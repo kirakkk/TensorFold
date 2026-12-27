@@ -87,6 +87,8 @@ pub const Draft = struct {
     costs: [16]lanes.config.Cost = undefined,
     n_costs: usize = 0,
     times: Times = .{},
+    replay: ?@import("frame_graph.zig").Cache = null,
+    request_replays: ?*u64 = null,
 
     /// The drafter of `dir` on the target `e`, whose taps must already be the drafter's; frames of `streams` at most.
     pub fn init(gpa: std.mem.Allocator, io: std.Io, e: Target, dir: []const u8, streams: usize) !*Draft {
@@ -221,6 +223,12 @@ pub const Draft = struct {
 
     pub fn deinit(d: *Draft) void {
         d.e.stream.synchronize() catch {};
+        if (d.replay) |*graphs| {
+            std.log.info("DFlash2 holds={d} frames={d} captured={d} replayed={d} eager={d}", .{
+                d.times.holds, graphs.rounds, graphs.captured, graphs.replayed, graphs.rounds - graphs.captured - graphs.replayed,
+            });
+            graphs.deinit();
+        }
         var it = d.streams.valueIterator();
         while (it.next()) |o| d.drop(o.*);
         d.streams.deinit(d.gpa);
@@ -380,7 +388,10 @@ pub const Draft = struct {
             try hip.raw.upload(d.scalars_dev, l.mask, st[l.mask..][0 .. 4 * B], s);
         }
         d.arena.reset();
-        const out = try frame.forward(d.e.ops(&d.arena), d.net(), l, d.scalars_dev.base(), items.len, block);
+        const out = if (items.len == 1 and d.replay != null)
+            try @import("frame_graph.zig").single(d, &d.replay.?, block)
+        else
+            try frame.forward(d.e.ops(&d.arena), d.net(), l, d.scalars_dev.base(), items.len, block);
         const rows = items.len * (block - 1);
         try d.fetch(l.top_ids, out.top_ids, 4 * rows * c.topk);
         try d.fetch(l.top_vals, out.top_vals, 2 * rows * c.topk);
@@ -544,6 +555,7 @@ test {
     _ = select;
     _ = context;
     _ = frame;
+    _ = @import("frame_graph.zig");
 }
 
 test "an absorb starts at its own start, and refuses features whose first row is another position" {

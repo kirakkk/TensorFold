@@ -7,9 +7,16 @@ const model = @import("model.zig");
 const kv_tier = @import("../kv_tier_store.zig");
 
 const Dims = model.Dims;
+const hkv_state = @import("hkv_state.zig");
+const Session = @import("hkv_session.zig").Session;
 
 /// Most rows a verified window holds: the pending token and up to 15 drafts (copies use the width; MTP drafts 3).
 pub const max_window = 16;
+
+/// The positions a stream holds: the window and a verify's rows past it, on 64.
+pub fn capacity(window: usize) usize {
+    return std.mem.alignForward(usize, window + max_window + 1, 64);
+}
 
 /// Ring slots kept for unpooled raw indexer keys: holds any open block prefix plus a full verify window.
 pub fn rawCap(ratio: usize) usize {
@@ -42,6 +49,34 @@ pub const Layout = struct {
     tiered: bool = false,
     planned: bool = false,
     state_f16: bool = false,
+    compact_layers: usize = 0,
+    compact_bytes: usize = 0,
+
+    pub fn withHkv(l: Layout, policy: hip.Policy, kinds: []const bool) Layout {
+        if (!policy.hkv.reduced()) return l;
+        var x = l;
+        for (kinds, 0..) |linear, id| x.compact_layers += @intFromBool(!linear and policy.hkv.selected(id));
+        x.compact_bytes = hkv_state.Layout.of(policy, l.cap).bytes();
+        return x;
+    }
+
+    pub fn sparseTotal(l: Layout) usize {
+        return (l.sparse - l.compact_layers) * l.sparseBytes() + l.compact_layers * l.compact_bytes;
+    }
+
+    /// Read the actual device slot after allocation. No cold session or reference window is needed.
+    pub fn flatStatsLine(l: Layout, logical: usize, buffer: *[1536]u8) []const u8 {
+        std.debug.assert(!l.tiered and l.compact_layers == 0);
+        return std.fmt.bufPrint(buffer, "HKV_STATS phase=startup mode=off logical_window={d} capacity={d} layers={d}" ++
+            " hkv_graphs=off target_graph_captures=0 target_graph_replays=0 drafter_graph_replays=0" ++
+            " baseline_qsa_device_bytes={d} actual_qsa_device_bytes={d} saved_device_bytes=0" ++
+            " flat_kv_bytes={d} raw_index_bytes={d} index_bytes={d}" ++
+            " hot_ring_bytes=0 recall_slot_bytes=0 staging_bytes=0 cold_disk_bytes=0 raw_disk_bytes=0" ++
+            " cold_write_bytes=0 cold_read_bytes=0 coalesced_reads=0 refresh_count=0", .{
+            logical,                   l.cap,                  l.sparse,                  l.sparseTotal(), l.sparseTotal(),
+            2 * l.kv_bytes * l.sparse, l.raw_bytes * l.sparse, l.pooled_bytes * l.sparse,
+        }) catch unreachable;
+    }
 
     /// Whether `policy` enables FP16 DeltaNet recurrent state for `d`.
     pub fn useStateF16(d: Dims, policy: hip.Policy) bool {
@@ -109,7 +144,7 @@ pub const Layout = struct {
 
     /// Device bytes of a stream's caches at `cap` positions.
     pub fn bytes(l: Layout) usize {
-        return l.sparse * l.sparseBytes() + l.linear * l.linearBytes() + l.tail_bytes;
+        return l.sparseTotal() + l.restBytes();
     }
 
     /// Bytes of the state after `at` positions: the sparse layers' first `at` rows and raw ring, the rest whole.
@@ -149,6 +184,7 @@ pub const Caches = struct {
     id: u32 = 0,
     /// Tiered sparse KV storage when policy.kv != .device (null: flat device KV, zero overhead).
     tier: ?*kv_tier.StreamTier = null,
+    hkv: ?*Session = null,
     /// The slot's DFlash2 tap ring (taps.zig), the pool's; 0: untapped.
     tap: u64 = 0,
     /// First position currently valid in `tap` (maxInt until written by prompt final-row copy or decode).
@@ -193,8 +229,16 @@ pub const Caches = struct {
         policy: hip.Policy,
         planned: bool,
     ) !Caches {
+        return initFor(gpa, d, dims, kinds, cap, act, eos, policy, planned, null, cap);
+    }
+
+    pub fn initFor(gpa: std.mem.Allocator, d: *const hip.Runtime, dims: Dims, kinds: []const bool, cap: usize, act: model.Kind, eos: i64, policy: hip.Policy, planned: bool, io: ?std.Io, logical: usize) !Caches {
         const tiered = policy.kv != .device;
-        const layout = Layout.ofWithState(dims, kinds, cap, act, tiered, planned, Layout.useStateF16(dims, policy));
+        if (policy.hkv.mode != .off and (tiered or act != .bf16 or dims.kv_heads != 2 or dims.head_dim != 256 or
+            dims.index_dim != 128 or dims.index_heads != 4 or dims.index_ratio != 4 or dims.index_top != 512))
+            return error.HkvUnsupportedShape;
+        const native = Layout.ofWithState(dims, kinds, cap, act, tiered, planned, Layout.useStateF16(dims, policy));
+        const layout = native.withHkv(policy, kinds);
         const slot = try gpa.alloc(usize, kinds.len);
         errdefer gpa.free(slot);
         var counts: [2]usize = .{ 0, 0 };
@@ -229,6 +273,7 @@ pub const Caches = struct {
             });
         }
         errdefer if (tier) |t| t.deinit();
+        const session = if (policy.hkv.mode == .off) null else try Session.init(gpa, io orelse return error.HkvNeedsIo, policy, kinds, mem.base(), cap, logical);
         return .{
             .layout = layout,
             .slot = slot,
@@ -238,12 +283,13 @@ pub const Caches = struct {
             .cin = cin,
             .history = .{ eos, eos },
             .tier = tier,
+            .hkv = session,
         };
     }
 
     /// Zeros only linear conv/recurrent states and the n-gram tail; sparse KV/indexer rows stay unzeroed past len.
     fn zeroRest(mem: hip.DeviceBuffer, l: Layout) !void {
-        const off = l.sparse * l.sparseBytes();
+        const off = l.sparseTotal();
         const n = l.restBytes();
         if (n == 0) return;
         const addr = mem.base() + off;
@@ -260,6 +306,7 @@ pub const Caches = struct {
     pub fn reset(c: *Caches, eos: i64) !void {
         try zeroRest(c.mem, c.layout);
         if (c.tier) |t| try t.reset();
+        if (c.hkv) |s| try s.reset();
         c.len = 0;
         c.pooled = 0;
         c.history = .{ eos, eos };
@@ -270,6 +317,7 @@ pub const Caches = struct {
 
     pub fn deinit(c: *Caches, gpa: std.mem.Allocator) void {
         if (c.tier) |t| t.deinit();
+        if (c.hkv) |s| s.deinit();
         c.cin.free();
         c.window.free();
         c.mem.free();
@@ -278,9 +326,15 @@ pub const Caches = struct {
         c.* = undefined;
     }
 
+    pub fn identity(c: *const Caches) hkv_state.Identity {
+        return if (c.hkv) |s| s.identity() else .{};
+    }
+
     pub fn sparse(c: *const Caches, layer: usize) SparseView {
         const l = c.layout;
-        const at = c.mem.base() + c.slot[layer] * l.sparseBytes();
+        const n = if (c.hkv) |s| s.before(layer) else 0;
+        const at = c.mem.base() + (c.slot[layer] - n) * l.sparseBytes() + n * l.compact_bytes;
+        if (c.hkv) |s| if (s.get(layer)) |h| if (h.layout.reduced()) unreachable;
         if (l.tiered) return .{ .k = 0, .v = 0, .raw = at, .pooled = at + l.raw_bytes };
         return .{
             .k = at,
@@ -292,7 +346,7 @@ pub const Caches = struct {
 
     pub fn linearAt(c: *const Caches, layer: usize) LinearView {
         const l = c.layout;
-        const at = c.mem.base() + l.sparse * l.sparseBytes() + c.slot[layer] * l.linearBytes();
+        const at = c.mem.base() + l.sparseTotal() + c.slot[layer] * l.linearBytes();
         return .{ .conv = at, .state = at + l.conv_bytes };
     }
 
@@ -312,7 +366,7 @@ pub const Caches = struct {
     /// The n-gram conv's tail rows (act dtype, (tail_rows, W)).
     pub fn tail(c: *const Caches) u64 {
         const l = c.layout;
-        return c.mem.base() + l.sparse * l.sparseBytes() + l.linear * l.linearBytes();
+        return c.mem.base() + l.sparseTotal() + l.linear * l.linearBytes();
     }
 
     /// Row `row` of the window's snapshots of linear layer `layer`; a layer's rows consecutive, as the kernels write.

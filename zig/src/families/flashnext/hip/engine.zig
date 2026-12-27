@@ -1,5 +1,7 @@
+// Modified by kirakkk for the Windows HIP and HorizonKV port. See NOTICE.
+
 //! Flash Next on one HIP device: the kernels, a stream, the rank's weights, the host n-gram tables and the scratch.
-const std = @import("std"); // Modified by kirakkk. See NOTICE.
+const std = @import("std");
 const hip = @import("hip");
 const core = @import("core");
 const serve = @import("hip_serve");
@@ -30,6 +32,7 @@ pub const Options = struct {
     policy: hip.Policy = .{},
     /// Positions a stream holds at most (its prompt, reply and a window's rows).
     capacity: usize = 4096,
+    logical_window: usize = 0,
     /// Prompt rows a forward takes at most: a multiple of 64, so a prompt's bits do not depend on where it is cut.
     chunk: usize = 512,
     /// A smaller chunk to take when `chunk`'s scratch would admit fewer of the `want` streams (null: keep `chunk`).
@@ -44,14 +47,8 @@ pub const narrows = hip.policy.narrows;
 /// Bytes of the pinned staging a forward's uploads and n-gram rows go through.
 const staging_bytes = 64 << 20;
 
-/// A round's shape: each stream's cache slot and rows; one graph serves every later round of it.
-pub const Key = struct {
-    count: u32 = 0,
-    slots: [forward.max_segs]u32 = @splat(0),
-    rows: [forward.max_segs]u8 = @splat(0),
-    anchored: bool = false,
-};
-
+const graph_key = @import("graph_key.zig");
+pub const Key = graph_key.Key;
 /// What a round's launches leave: the forward's rows, the logits and where the arena stands after them.
 pub const Done = struct { out: forward.Out, logits: hip.ops.Tensor, used: usize };
 /// A round's replay: graphs cut at its collectives, which run between them (RCCL calls record slowly in a graph).
@@ -83,7 +80,8 @@ pub const Engine = struct {
     comm: ?hip.collective.Comm = null,
     act: model.Kind,
     eos: i64,
-    /// Rounds replay their shape's graph unless the policy says `graphs=off`.
+    drafter_graph_replays: u64 = 0,
+    /// HKV target replay requires an explicit opt-in and a complete resident window.
     graphed: bool,
     graphs: Graphs,
     chosen: ?*Graphs.Entry = null,
@@ -166,6 +164,13 @@ pub const Engine = struct {
         errdefer e.weights.deinit();
         e.weights.model.tp = e.comm;
         e.weights.model.kv_tier = o.policy.kv;
+        // Explicit plain runs must also skip the head's scratch sizing and load-time draft preparation.
+        if (o.policy.mtp.drafts == 0) e.weights.model.mtp = null;
+        if (o.policy.hkv.mode != .off) {
+            if (o.world != 1 or o.policy.kv != .device) return error.HkvSingleStream;
+            e.weights.model.mtp = null;
+            e.o.chunk = @min(e.o.chunk, @import("hkv_select.zig").max_chunk);
+        }
         e.weights.model.gdn_state_f16 = cache.Layout.useStateF16(e.weights.model.dims, o.policy);
         if (o.policy.kv != .device) {
             e.o.chunk = @min(e.o.chunk, std.mem.alignBackward(usize, @max(o.policy.kv_window, 64), 64));
@@ -228,8 +233,10 @@ pub const Engine = struct {
         errdefer e.drawer.deinit();
         e.votes = if (o.world > 1) try hip.Votes.init(&e.driver, o.world) else null;
         errdefer if (e.votes) |*v| v.deinit();
-        e.graphed = o.policy.graphs != .off;
+        e.drafter_graph_replays = 0;
+        e.graphed = if (o.policy.hkv.mode == .off) o.policy.graphsOn() else o.policy.hkv.graphs == .nonrefresh;
         e.graphs = Graphs.init(gpa);
+        if (o.policy.hkv.mode != .off) e.graphs.limit = 16;
         e.chosen = null;
         e.pool = .{};
         e.prompt_tap = null;
@@ -303,7 +310,7 @@ pub const Engine = struct {
     pub fn caches(e: *Engine, cap: usize) !cache.Caches {
         var buf: [config.max_layers]bool = undefined;
         const planned = gdn.supported(e.weights.model.dims, e.cfg.layers);
-        return cache.Caches.initWith(e.gpa, &e.driver, e.weights.model.dims, try e.kinds(&buf), cap, e.act, e.eos, e.o.policy, planned);
+        return cache.Caches.initFor(e.gpa, &e.driver, e.weights.model.dims, try e.kinds(&buf), cap, e.act, e.eos, e.o.policy, planned, e.io, e.o.logical_window);
     }
 
     /// Device bytes a stream takes at `cap` positions: caches, snapshots (0 when GDN planned), head, rows.
@@ -316,7 +323,7 @@ pub const Engine = struct {
         const tiered = e.o.policy.kv != .device;
         const d = e.weights.model.dims;
         const planned = gdn.supported(d, e.cfg.layers);
-        const l = cache.Layout.ofWithState(d, ks, cap, e.act, tiered, planned, cache.Layout.useStateF16(d, e.o.policy));
+        const l = cache.Layout.ofWithState(d, ks, cap, e.act, tiered, planned, cache.Layout.useStateF16(d, e.o.policy)).withHkv(e.o.policy, ks);
         const tier_bytes = sparse_tier.deviceBytes(d, l.sparse, cap, e.act.size(), e.o.policy);
         var head: usize = 0;
         if (with_mtp) if (e.weights.model.mtp) |h| {
@@ -409,10 +416,16 @@ pub const Engine = struct {
 
     /// Commit accepted rows for a batch of streams (O(1) host-only under deferred anchor; fallback per-stream).
     pub fn keepWindows(e: *Engine, items: []const KeepItem) !void {
-        if (e.anchor) |st| return st.keepWindows(items, e.cfg.index_ratio);
+        if (e.o.policy.hkv.mode != .off) try @import("tree.zig").checkKeep(items);
+        if (e.anchor) |st| {
+            try st.keepWindows(items, e.cfg.index_ratio);
+            for (items) |it| if (it.caches.hkv) |s| try s.keep(e.stream, it.caches.len, it.kept);
+            return;
+        }
         for (items) |it| {
             if (it.path) |p| for (p, 0..) |r, j| if (r != j) return error.BadKeep;
             try anchor.keepFallback(&e.driver, e.ops(&e.arena), e.weights.model.gdn, it.caches, it.tokens, it.kept, e.cfg.index_ratio, &e.sync_gen, &e.host_dirty, e);
+            if (it.caches.hkv) |s| try s.keep(e.stream, it.caches.len, it.kept);
         }
     }
 
@@ -447,11 +460,28 @@ pub const Engine = struct {
         }
         if (c.tier) |t| try t.prepareWrite(c.len, tokens.len, e.stream.handle);
         e.arena.reset();
-        const segs = [_]forward.Seg{.{ .c = c, .tokens = tokens, .pos = c.len, .marks = marks, .media = media }};
+        const segs = [_]forward.Seg{.{ .c = c, .tokens = tokens, .pos = c.len, .hkv_call = .user_append, .marks = marks, .media = media }};
         const staged = if (e.ple_pipe != null) try forward.stageMeta(&e.weights.model, &e.host, &segs) else try forward.stage(&e.weights.model, &e.host, &segs, false);
         e.host_dirty = true;
         const pos0 = c.len;
         const out = try forward.runWithPrefetch(e.ops(&e.arena), &e.weights.model, &e.host, &segs, false, staged, next, mix_mode);
+        if (c.hkv) |s| {
+            try s.keep(e.stream, c.len + tokens.len, tokens.len);
+            s.prompt_end = c.len + tokens.len;
+            s.prompt_prev_rows = s.prompt_last_rows;
+            s.prompt_prev_warm = s.prompt_warm_layers;
+            s.prompt_last_rows = tokens.len;
+            s.prompt_warm_layers = 0;
+            s.prompt_trace_end = s.round;
+            s.prompt_reads = 0;
+            s.prompt_fetches = 0;
+            for (s.layers) |*layer| {
+                if (layer.work.warm and layer.work.end == s.prompt_end and layer.work.count >= 512)
+                    s.prompt_warm_layers += 1;
+                s.prompt_reads += layer.cold.stats.bytes_read;
+                s.prompt_fetches += layer.cold.stats.fetch_calls;
+            }
+        }
         c.len += tokens.len;
         try @import("taps.zig").notePrompt(&e.weights.model, &e.driver, e.stream, c, pos0, tokens.len);
         return out;
@@ -459,24 +489,13 @@ pub const Engine = struct {
 
     /// The graph choice for a round of windows `segs`, from its shape's history; every rank makes it in the same order.
     pub fn choose(e: *Engine, segs: []const forward.Seg) !Pick {
-        e.chosen = null;
-        if (!e.graphed) return .eager;
-        for (segs) |g| if (g.media != null) return .eager;
-        const before = e.graphs.entries.items.len;
-        const entry = try e.graphs.find(try keyOf(e, segs));
-        e.chosen = entry;
-        // a shape is recorded the second time it is met: a stream's first rounds of each width run eagerly
-        if (e.graphs.entries.items.len > before) return .eager;
-        return switch (entry.state) {
-            .ready => .replay,
-            .seen => .capture,
-            .failed => .eager,
-        };
+        return graph_key.choose(e, segs);
     }
 
     /// A round of windows and its logits as `pick` says (rank 0's, after every rank's `choose`).
     pub fn round(e: *Engine, segs: []const forward.Seg, pick: Pick) !Done {
         if (e.stopped) return error.GroupStopped;
+        const hkv = try graph_key.validate(e, segs, pick);
         defer for (segs) |g| {
             g.c.pooled = (g.pos + g.tokens.len) / e.cfg.index_ratio;
             if (g.c.tap != 0 and g.c.tap_from > g.pos) g.c.tap_from = g.pos;
@@ -504,42 +523,8 @@ pub const Engine = struct {
             try s.round.fill(segs);
         }
         e.host_dirty = true;
-        const began = nowNs(e.io);
-        defer e.graphs.submit_ns += @intCast(nowNs(e.io) - began);
-        e.graphs.rounds += 1;
         const ctx: Body = .{ .e = e, .segs = segs, .staged = staged };
-        const res = res: {
-            const entry = e.chosen orelse break :res try body(ctx);
-            e.chosen = null;
-            switch (pick) {
-                .eager => break :res try body(ctx),
-                .replay => {
-                    if (entry.state != .ready) return error.GraphsDisagree;
-                    e.arena.used = entry.out.used;
-                    try entry.exec.?.launchOn(e.stream);
-                    e.graphs.replayed += 1;
-                    break :res entry.out;
-                },
-                .capture => {
-                    const at = e.arena.mark();
-                    const decline = e.o.policy.failsCapture(e.o.rank);
-                    const got = hip.vote.record(Done, e.gpa, e.stream, &e.weights.model.tp, decline, ctx, body);
-                    e.graphs.capture_ns += @intCast(nowNs(e.io) - began);
-                    if (got.split) |split| e.graphs.hold(entry, split, got.out);
-                    const all = if (e.votes) |*v| try v.agree(e.comm.?, got.vote, e.stream) else got.vote;
-                    if (all == .kept) {
-                        try entry.exec.?.launchOn(e.stream);
-                        break :res entry.out;
-                    }
-                    e.graphs.revoke(entry);
-                    e.arena.release(at);
-                    if (all == .declined) break :res try body(ctx);
-                    if (e.o.world == 1) return error.OutOfDeviceMemory;
-                    e.stopped = true;
-                    return error.GroupStopped;
-                },
-            }
-        };
+        const res = try graph_key.submit(ctx, pick, hkv, body);
         if (e.anchor) |st| st.afterRound(segs);
         return res;
     }
@@ -547,7 +532,9 @@ pub const Engine = struct {
     /// Slot `slot`'s caches, fresh, for a new stream (made at the capacity the first time).
     pub fn lease(e: *Engine, slot: u32) !cache.Caches {
         if (e.anchor) |st| st.resetSlot(slot);
-        return e.pool.lease(e.gpa, slot, e.stream, e.eos, e.o.capacity, e);
+        const c = try e.pool.lease(e.gpa, slot, e.stream, e.eos, e.o.capacity, e);
+        if (c.hkv != null) e.drafter_graph_replays = 0;
+        return c;
     }
 
     /// The first stream's caches made now (at load) rather than by the first prompt; later slots on their first lease.
@@ -557,6 +544,10 @@ pub const Engine = struct {
 
     /// A finished stream's caches back to their slot.
     pub fn unlease(e: *Engine, c: cache.Caches) void {
+        if (c.hkv) |s| {
+            s.drafter_graph_replays = e.drafter_graph_replays;
+            s.report("request");
+        }
         e.pool.unlease(c);
     }
 };
@@ -572,22 +563,6 @@ fn body(ctx: Body) anyerror!Done {
     for (ctx.segs) |g| rows += g.tokens.len;
     const logits = try @import("head_screen.zig").roundLogits(e, o, out.mixed, rows);
     return .{ .out = out, .logits = logits, .used = e.arena.used };
-}
-
-fn keyOf(e: *const Engine, segs: []const forward.Seg) !Key {
-    if (segs.len > forward.max_segs) return error.TooManyStreams;
-    var k: Key = .{ .count = @intCast(segs.len), .anchored = if (e.anchor) |st| !gdn.allSingle(segs) or st.anyPending(segs) else false };
-    for (segs, 0..) |g, i| {
-        // a graph names its slot's buffers: caches made elsewhere would have it use another stream's or freed memory
-        if (g.c.layout.cap != e.o.capacity or !e.pool.holds(g.c)) return error.CachesNotPooled;
-        k.slots[i] = g.c.id;
-        k.rows[i] = @intCast(g.tokens.len);
-    }
-    return k;
-}
-
-fn nowNs(io: std.Io) i96 {
-    return std.Io.Timestamp.now(io, .awake).nanoseconds;
 }
 
 /// The checkpoint index's weight_map, read from `dir` (the answer and everything it points at live on `a`).

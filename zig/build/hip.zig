@@ -174,7 +174,9 @@ pub fn steps(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.buil
     }) }));
     b.step("test-qwen-vision-contract-host", "Qwen HIP contract references and wrappers without a device").dependOn(&vision_contract_host.step);
     test_step.dependOn(&vision_contract_host.step);
-    b.step("test-draft-hip-host", "HIP draft source metadata without devices").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = host.native, .filters = &.{"draft sources:"} })).step);
+    const draft_tests = b.step("test-draft-hip-host", "HIP draft metadata and graph lifecycle without devices");
+    draft_tests.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = host.native, .filters = &.{"draft sources:"} })).step);
+    draft_tests.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = host.family, .filters = &.{"HKV DFlash2"} })).step);
     test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = host.hip })).step);
     b.step("test-rank-link-hip-host", "The HIP ranks' link on the host: joins, refusals and the key proof").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = host.hip, .filters = &.{ "security:", "ranks that match join", "a rank started with another world", "a rank with other weights", "hellos differ", "startup steps:", "a rank that leaves", "a family's startup", "a change every rank makes" } })).step);
     b.step("test-qwen-hip-formats-host", "Qwen HIP format offers: the BF16 refusal, and discovery against actual config and matrix admission").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = host.family, .filters = &.{ "a bf16 checkpoint without a joint head", "capability audit: HIP Qwen format" } })).step);
@@ -183,6 +185,8 @@ pub fn steps(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.buil
     b.step("test-qwen35-hip-host", "Qwen HIP family CPU tests with inert kernels").dependOn(&family_host.step);
     b.step("test-qwen35-hip-faults-host", "Qwen HIP page-reference rollback without devices").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = host.family, .filters = &.{"Qwen HIP page faults:"} })).step);
     test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = host.flashnext })).step);
+    const hkv_tests = b.addRunArtifact(b.addTest(.{ .root_module = host.flashnext, .filters = &.{"HKV "} }));
+    b.step("test-hkv-host", "Flash Next HorizonKV CPU-only layout and transfer tests").dependOn(&hkv_tests.step);
     b.step("test-flashnext-proposal-hip-host", "Original Flash Next HIP IDs and head-row spans without device runtime").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = host.flashnext, .filters = &.{"Flash Next proposal:"} })).step);
     test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = host.nemotron })).step);
     b.step("test-nemotron-hip-faults-host", "Nemotron HIP adoption rollback without devices").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = host.nemotron, .filters = &.{"Nemotron HIP page faults:"} })).step);
@@ -375,6 +379,7 @@ pub fn engineModules(b: *std.Build, target: std.Build.ResolvedTarget, optimize: 
         .optimize = optimize,
         .link_libc = true,
         .imports = &.{
+            .{ .name = "hkv_images", .module = kernels },
             .{ .name = "hip", .module = hip },
             .{ .name = "lanes", .module = lanes },
             .{ .name = "core", .module = core },
@@ -487,6 +492,21 @@ pub fn kernelObjects(b: *std.Build, hipcc: []const u8, hipcc_resolved: []const u
     const bitcode = device_lib orelse deviceLib(b, hipcc_resolved);
     const files = objectFiles(b, .{ .name = hipcc, .resolved = hipcc_resolved, .device_lib = bitcode, .relax_branches = relax_branches }, arch);
     var decls: []const u8 = "";
+    // HKV has its own entry points. Keep the group ordinals unchanged.
+    if (builtin.os.tag == .windows and std.mem.eql(u8, arch, "gfx1201")) {
+        const dir = "zig/src/families/flashnext/hip/hkv_c/";
+        const run = hipccRun(b, hipcc, &.{ "--genco", "-std=c++17", "--offload-arch=gfx1201", "-O3", "-ffp-contract=off", "-fdenormal-fp-math=ieee" });
+        if (bitcode) |path| run.addArg(b.fmt("--hip-device-lib-path={s}", .{path}));
+        inline for (.{ "hkv_gpu.hip", "hkv_abi.h", "hkv_codec.hpp", "hkv_policy.hpp", "hkv_rank.hpp" }) |dep| run.addFileInput(b.path(dir ++ dep));
+        inline for (.{ "ops/common.hpp", "flashnext/block_sum.hpp", "flashnext/index_pool.hpp" }) |dep|
+            run.addFileInput(b.path("zig/kernels/hip/" ++ dep));
+        run.addFileArg(b.path(dir ++ "hkv_kernels.hip"));
+        run.addArg("-o");
+        const object = run.addOutputFileArg("hkv_gfx1201.hsaco");
+        _ = files.addCopyFile(object, "hkv_gfx1201.hsaco");
+        decls = "pub const hkv align(8) = @embedFile(\"hkv_gfx1201.hsaco\").*;\n";
+        b.step("hkv-hip-build", "Compile and install the gfx1201 HKV module only").dependOn(&b.addInstallFile(object, "lib/hkv_gfx1201.hsaco").step);
+    }
     var refs: []const u8 = "";
     for (0..groups.len) |i| {
         decls = b.fmt("{s}const g{d} align(8) = @embedFile(\"group{d}.hsaco\").*;\n", .{ decls, i, i });

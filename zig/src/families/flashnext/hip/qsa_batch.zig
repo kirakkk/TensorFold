@@ -1,5 +1,5 @@
 //! Single-token multi-stream batched QSA decode (1 launch/op across all M streams instead of M launches).
-const std = @import("std");
+const std = @import("std"); // Modified by kirakkk for Windows HIP. See NOTICE.
 const hip = @import("hip");
 const model = @import("model.zig");
 const forward = @import("forward.zig");
@@ -26,7 +26,7 @@ pub fn canBatch(
     if (d.head_dim != 256 or d.index_dim != 128 or d.rotary != 64 or d.index_heads != 4) return false;
     if (d.heads != d.kv_heads * 8 or o.l.exl3.flags == 0) return false;
     if (rows * d.kv_heads > hip.launches.exl3.Fns.flags_cap) return false;
-    for (segs) |g| if (g.tokens.len != 1 or g.c.tier != null or g.c.layout.tiered) return false;
+    for (segs) |g| if (g.tokens.len != 1 or g.c.tier != null or g.c.hkv != null or g.c.layout.tiered) return false;
     return true;
 }
 

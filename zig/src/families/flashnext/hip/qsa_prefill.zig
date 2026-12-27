@@ -1,5 +1,5 @@
 //! Flash Next gfx12 WMMA prefill QSA + indexer (zero-LDS RoPE, chunk-invariant dense + aligned deterministic union8).
-const std = @import("std");
+const std = @import("std"); // Modified by kirakkk for Windows HIP. See NOTICE.
 const hip = @import("hip");
 const model = @import("model.zig");
 const cache = @import("cache.zig");
@@ -19,6 +19,17 @@ const max_union_blocks: usize = 2048;
 
 /// Arena bytes one indexer launch's block order keys may take; longer windows score fewer rows a launch.
 const idx_score_bytes: usize = 128 << 20;
+
+/// Whether a prompt step's sparse attention takes the WMMA `qsa_prefill` path; tiered streams stage into flat K/V.
+pub fn eligible(o: Ops, m: *const model.Model, d: model.Dims, segs: []const forward.Seg, staged: ?mixers.Rows) bool {
+    if (o.window or !o.fused() or @import("mixers_mrope.zig").hasMedia(segs) or staged == null or d.rotary != 64) return false;
+    const act = @backingInt(m.act);
+    if (!o.l.fn_qsa_prefill_eligible(act, d.heads, d.kv_heads, d.head_dim, d.index_heads, d.index_dim, d.index_top)) return false;
+    if (m.kv_tier == .device) return true;
+    if (hip.vote.active_recorder != null or m.tier_flat.k == 0) return false;
+    for (segs) |g| if (g.c.tier == null or g.pos + g.tokens.len > m.tier_flat.cap) return false;
+    return true;
+}
 
 /// End-to-end prefill QSA: zero-LDS RoPE (Q/IQ/K), KV write, indexer update, fused indexer + union8/dense + gate.
 pub fn run(

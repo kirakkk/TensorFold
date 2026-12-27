@@ -32,6 +32,7 @@ pub fn CacheOf(comptime Key: type, comptime Out: type, comptime Exec: type) type
         gpa: std.mem.Allocator,
         entries: std.ArrayList(Entry) = .empty,
         clock: u64 = 0,
+        limit: usize = max_entries,
         /// Launches run, replayed and captured; the host's nanoseconds from a launch's start to its work queued.
         rounds: u64 = 0,
         submit_ns: u64 = 0,
@@ -56,7 +57,7 @@ pub fn CacheOf(comptime Key: type, comptime Out: type, comptime Exec: type) type
                 e.tick = g.clock;
                 return e;
             };
-            if (g.entries.items.len >= max_entries) {
+            if (g.entries.items.len >= g.limit) {
                 var oldest: usize = 0;
                 for (g.entries.items, 0..) |e, i| if (e.tick < g.entries.items[oldest].tick) {
                     oldest = i;
@@ -71,9 +72,9 @@ pub fn CacheOf(comptime Key: type, comptime Out: type, comptime Exec: type) type
         /// Drops a shape's graph (a rank could not capture it): the shape runs eagerly from now on.
         pub fn revoke(g: *Self, e: *Entry) void {
             if (e.exec) |*x| x.deinit();
+            if (e.state == .ready and g.captured > 0) g.captured -= 1;
             e.exec = null;
             e.state = .failed;
-            if (g.captured > 0) g.captured -= 1;
         }
 
         /// Removes every entry whose key satisfies `pred`, freeing its executable graph if captured.

@@ -1,5 +1,3 @@
-// Modified by kirakkk for the Windows HIP and HorizonKV port. See NOTICE.
-
 //! The lane core's HIP backend for Flash Next: each stream its own caches, each window verified and kept exactly.
 const std = @import("std");
 const hip = @import("hip");
@@ -21,11 +19,11 @@ const ngram = @import("ngram.zig");
 const vision = @import("vision.zig");
 const pc = @import("engine_api").prompt_cache;
 const logrows = @import("logrows.zig");
-
+const appendRows = @import("hkv_select.zig").appendRows;
 const be = lanes.backend;
 const draw = serve.draw;
 
-/// Drawn tokens a handle names, newest last.
+/// Drawn tokens a handle names, newest last. Modified by kirakkk. See NOTICE.
 pub const ring = 1024;
 /// The kept states' bounce buffer: one copy's chunk of a state.
 const bounce_bytes = 32 << 20;
@@ -113,7 +111,7 @@ pub const Fx = struct {
             .streams = streams,
             .ones = try hip.DeviceBuffer.fromHost(&e.driver, std.mem.sliceAsBytes(host)),
             .draft_ids = &.{},
-            .drafts = facts_mod.capDrafts(e.o.policy.mtp.drafts),
+            .drafts = if (e.o.policy.hkv.mode != .off) 0 else facts_mod.capDrafts(e.o.policy.mtp.drafts),
         };
         errdefer f.ones.free();
         if (e.weights.model.taps.n == 0) if (e.weights.model.mtp) |h| {
@@ -121,7 +119,7 @@ pub const Fx = struct {
             draft_batch.initDraftStream(f, streams);
         };
         // a tiered KV boot skips the timing pass (its rounds would run on a tiered slot): drafts price from priors
-        if (e.o.world == 1 and e.o.policy.kv == .device) f.timed = timed_mod.measure(f) catch |err| blk: {
+        if (f.drafts > 0 and e.o.world == 1 and e.o.policy.kv == .device and e.o.policy.hkv.mode == .off) f.timed = timed_mod.measure(f) catch |err| blk: {
             std.log.warn("flashnext: round costs not timed ({s}); draft depth runs on priors", .{@errorName(err)});
             break :blk null;
         };
@@ -161,7 +159,7 @@ pub const Fx = struct {
 
     /// Keep prompt states in `budget` host bytes on the prompt kernels' 64-row grid, each a token past its rows.
     pub fn keepPrompts(f: *Fx, budget: u64) void {
-        if (budget == 0) return;
+        if (budget == 0 or f.e.o.policy.hkv.mode != .off) return;
         f.bounce = hip.HostBuffer.alloc(&f.e.driver, bounce_bytes) catch null; // none: the copies pin their pages
         f.store = pc.Store.init(f.gpa, .{ .ptr = f, .vtable = &.{ .bytes = states.bytes, .save = states.save, .restore = states.restore, .drop = states.drop } }, .{ .lookahead = 1, .planned = true, .grid = 64 }, budget);
     }
@@ -177,7 +175,7 @@ pub const Fx = struct {
     }
 
     pub fn backend(f: *Fx) be.Backend {
-        return .{ .ptr = f, .first_before_draft = true, .vtable = &.{
+        return .{ .ptr = f, .first_before_draft = true, .keep_full_lone = f.e.o.policy.hkv.mode != .off, .vtable = &.{
             .prefill = prefillFn,
             .prefill_step = prefillStepFn,
             .prefill_many = @import("prompts_many.zig").prefillMany,
@@ -291,9 +289,10 @@ pub const Fx = struct {
         while (f.slotBusy(slot, gop.key_ptr.*)) slot += 1;
         // Start chunk 0's host n-gram gather before cache lease/zeroing so it overlaps lease + embed + layer 0.
         if (f.store == null and f.lanes.count() <= 1) if (e.ple_pipe) |pipe| {
-            const n0 = pipe.firstRows(prompt.len, e.o.chunk);
+            const n0 = appendRows(e.o.policy.hkv.mode == .int8, prompt.len, 0, pipe.firstRows(prompt.len, e.o.chunk));
             if (n0 > 0) pipe.prefetch(slot, 0, .{ e.eos, e.eos }, prompt[0..n0]) catch {};
         };
+        if (slot != 0 and e.o.policy.hkv.mode != .off) return error.HkvSingleStream;
         const caches = try e.lease(slot);
         errdefer e.unlease(caches);
         // a stream that never drafts (or uses an external drafter) keeps no MTP head
@@ -327,7 +326,7 @@ pub const Fx = struct {
         }
         // Disk/mmap fallback: when prompt cache ran, start prefetching the first uncached chunk before layer 0.
         if (f.store != null and fill.at < prompt.len) if (e.ple_pipe) |pipe| {
-            const n0 = pipe.firstRows(prompt.len - fill.at, e.o.chunk);
+            const n0 = appendRows(e.o.policy.hkv.mode == .int8, prompt.len, fill.at, pipe.firstRows(prompt.len - fill.at, e.o.chunk));
             if (n0 > 0) pipe.prefetch(lane.caches.id, fill.at, lane.caches.history, prompt[fill.at..][0..n0]) catch {};
         };
         s.cached = @intCast(fill.at);
@@ -335,7 +334,7 @@ pub const Fx = struct {
         return lane;
     }
 
-    /// One prompt chunk on the 64-row grid; the head absorbs its rows; the last draws the first token. `_: u32`.
+    /// The last prompt chunk draws the first token. INT8 HKV reserves a separate question suffix.
     fn prefillStepFn(ptr: *anyopaque, s: *lanes.Stream, _: u32) anyerror!bool {
         const f = of(ptr);
         states.settle(f);
@@ -347,8 +346,9 @@ pub const Fx = struct {
         const fill = &lane.fill.?;
         const at = fill.at;
         const stop: usize = if (fill.next < fill.count) fill.stops[fill.next] else prompt.len;
-        // the idle chunk alone, the shorter one while other streams decode between chunks (both on the 64-row grid)
-        const chunk: usize = if (f.decoding(lane)) @min(e.o.policy.fill_rows, e.o.chunk) else if (e.ple_pipe != null and at == fill.from) e.ple_pipe.?.firstRows(prompt.len - at, e.o.chunk) else e.o.chunk;
+        const int8 = e.o.policy.hkv.mode == .int8;
+        const limit: usize = if (f.decoding(lane)) @min(e.o.policy.fill_rows, e.o.chunk) else if (e.ple_pipe != null and at == fill.from) e.ple_pipe.?.firstRows(prompt.len - at, e.o.chunk) else e.o.chunk;
+        const chunk = appendRows(int8, prompt.len, at, limit);
         var to = @min(stop, at + chunk);
         // the chunk goes on through each kept row its side buffers hold, writing the row's state aside (the same bytes)
         var marks: [cache.max_window]forward.Mark = undefined;
@@ -380,7 +380,7 @@ pub const Fx = struct {
         var next_hint: ?forward.Prefetch = null;
         if (!last) {
             const next_stop: usize = if (taken < fill.count) fill.stops[taken] else prompt.len;
-            const next_to = @min(next_stop, to + chunk);
+            const next_to = @min(next_stop, to + appendRows(int8, prompt.len, to, if (int8) e.o.chunk else limit));
             if (next_to > to) next_hint = .{ .stream_id = lane.caches.id, .pos = to, .history = ngram.after(lane.caches.history, prompt[at..to]), .tokens = prompt[to..next_to] };
         }
         const media: ?vision.MediaView = if (lane.vision) |*v| v.view() else null;
@@ -497,9 +497,12 @@ pub const Fx = struct {
             try f.msg.appendSlice(f.gpa, &.{ @backingInt(worker.Op.verify), @intCast(windows.len), 0 });
         }
         for (windows, 0..) |w, i| {
-            if (w.parents != null) return error.TreesNotBuilt;
             const lane = f.lanes.get(w.stream) orelse return error.UnknownStream;
-            if (lane.pending) |p| try f.mark(lane, p.rows);
+            try @import("tree.zig").checkWindow(w, windows.len, &lane.caches);
+            if (lane.pending) |p| {
+                if (lane.caches.hkv != null) return error.MissingKeep;
+                try f.mark(lane, p.rows);
+            }
             const n = w.rows();
             if (n > cache.max_window) return error.WindowTooWide;
             if (w.held > lane.held_n or (w.held > 0 and w.tokens.len > 0)) return error.NoHeldDrafts;
@@ -508,7 +511,7 @@ pub const Fx = struct {
             const len = lane.caches.len;
             for (w.positions, 0..) |p, r| if (p != len + 1 + r) return error.PositionMismatch;
             const media = if (lane.vision) |*v| v.view() else null;
-            segs[i] = .{ .c = &lane.caches, .tokens = tokens[i][0..n], .pos = len, .media = media };
+            segs[i] = .{ .c = &lane.caches, .tokens = tokens[i][0..n], .pos = len, .hkv_call = .spec_verify, .media = media };
             total += n;
             if (f.link != null) {
                 try f.msg.appendSlice(f.gpa, &.{ lane.id, @intCast(n) });
@@ -564,7 +567,8 @@ pub const Fx = struct {
         for (windows, paths) |w, path| {
             const lane = f.lanes.get(w.stream) orelse return error.UnknownStream;
             for (path, 0..) |r, j| if (r != j) return error.TreesNotBuilt;
-            const p = &(lane.pending orelse continue);
+            try @import("tree.zig").checkWindow(w, windows.len, &lane.caches);
+            const p = if (lane.pending) |*pending| pending else continue;
             if (f.link != null) try f.send(&.{ @backingInt(worker.Op.keep), lane.id, @intCast(path.len), @intCast(p.rows) });
             items[n] = .{ .caches = &lane.caches, .tokens = p.tokens[0..p.rows], .kept = path.len };
             kept_lanes[n] = lane;

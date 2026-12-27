@@ -1,5 +1,5 @@
 //! --drafter on Flash Next's HIP engine: qwen3_5's HIP DFlash2 drafter over the engine's taps and shared head.
-const std = @import("std");
+const std = @import("std"); // Modified by kirakkk for Windows HIP. See NOTICE.
 const hip = @import("hip");
 const qwen = @import("qwen3_5");
 const Engine = @import("engine.zig").Engine;
@@ -33,6 +33,13 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, e: *Engine, dir: []const u8, str
     errdefer e.pool.tap_bytes = 0;
     try @import("head_screen.zig").attachDraft2b(gpa, &e.driver, &e.lib, e.stream, m, &e.weights.buffers);
     const d = try Draft.init(gpa, io, target(e), dir, @min(@max(streams, 1), qwen.draft.max_streams));
+    // The load-time hold prices remain eager. Only single-stream frames can enter this cache.
+    if (streams == 1 and e.o.policy.hkv.graphs != .off and e.o.policy.hkv.reduced() and d.c.block == 8 and
+        !e.o.policy.failsCapture(0))
+    {
+        d.replay = .init(gpa);
+        d.request_replays = &e.drafter_graph_replays;
+    }
     std.log.info("flashnext: DFlash2 holds {d:.2} ms at 1 draft, {d:.2} at {d} (tap ring {d:.1} MiB shared + {d:.2} MiB/slot)", .{
         d.hold_ms[0],
         d.hold_ms[1],

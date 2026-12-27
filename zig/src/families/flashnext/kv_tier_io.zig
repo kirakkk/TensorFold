@@ -1,5 +1,5 @@
 //! Backend-neutral tiered KV primitives: O(1) doubly-linked LRU and O_DIRECT block file with buffered fallback.
-const std = @import("std");
+const std = @import("std"); // Modified by kirakkk for Windows HIP. See NOTICE.
 const builtin = @import("builtin");
 
 pub const align_io = 4096;
@@ -118,7 +118,8 @@ const Extent = struct { first_blk: usize, len_blks: usize, req_start: usize, req
 
 /// Per-stream O_DIRECT NVMe block file indexed by `(layer * max_blocks + b) * block_bytes` with io_uring batching.
 pub const BlockFile = struct {
-    fd: std.posix.fd_t = -1,
+    fd: if (builtin.os.tag == .windows) c_int else std.posix.fd_t = -1,
+    win_file: if (builtin.os.tag == .windows) ?std.Io.File else void = if (builtin.os.tag == .windows) null else {},
     direct: bool = false,
     block_bytes: usize,
     max_blocks: usize,
@@ -192,6 +193,17 @@ pub const BlockFile = struct {
     }
 
     fn closeFile(bf: *BlockFile) void {
+        if (comptime builtin.os.tag == .windows) {
+            const io = std.Io.Threaded.global_single_threaded.io();
+            if (bf.win_file) |file| {
+                file.close(io);
+                std.Io.Dir.cwd().deleteFile(io, std.mem.sliceTo(&bf.path_buf, 0)) catch {};
+                bf.win_file = null;
+                bf.fd = -1;
+                bf.has_file = false;
+            }
+            return;
+        }
         if (bf.fd >= 0) {
             _ = std.c.close(bf.fd);
             bf.fd = -1;
@@ -210,6 +222,13 @@ pub const BlockFile = struct {
         const s = try std.fmt.bufPrint(bf.path_buf[0 .. bf.path_buf.len - 1], "{s}/tf_kv_{d}_{d}.bin", .{ base, pid, seq });
         bf.path_buf[s.len] = 0;
         const path: [:0]const u8 = bf.path_buf[0..s.len :0];
+        if (comptime builtin.os.tag == .windows) {
+            const io = std.Io.Threaded.global_single_threaded.io();
+            bf.win_file = try std.Io.Dir.cwd().createFile(io, path, .{ .exclusive = true, .read = true });
+            bf.fd = 0; // Open indicator only. Windows uses the file handle for positioned I/O.
+            bf.has_file = true;
+            return;
+        }
         const want_direct = comptime builtin.os.tag == .linux;
         if (want_direct and bf.block_bytes % align_io == 0) {
             const fd = std.c.open(
@@ -250,6 +269,11 @@ pub const BlockFile = struct {
     pub fn writeBlock(bf: *BlockFile, layer: usize, block: usize, src: []const u8) !void {
         if (src.len != bf.block_bytes) return error.BadBlockSize;
         try bf.ensureOpen();
+        if (comptime builtin.os.tag == .windows) {
+            try bf.win_file.?.writePositionalAll(std.Io.Threaded.global_single_threaded.io(), src, bf.offsetOf(layer, block));
+            bf.writes += 1;
+            return;
+        }
         @memcpy(bf.io_buf[0..bf.block_bytes], src);
         const off = bf.offsetOf(layer, block);
         var done: usize = 0;
@@ -275,6 +299,10 @@ pub const BlockFile = struct {
 
     /// Writes a contiguous run of blocks `[first_blk .. first_blk + srcs.len)` via large O_DIRECT pwrite chunks.
     pub fn writeRun(bf: *BlockFile, layer: usize, first_blk: usize, srcs: []const []const u8) !void {
+        if (comptime builtin.os.tag == .windows) {
+            for (srcs, 0..) |src, i| try bf.writeBlock(layer, first_blk + i, src);
+            return;
+        }
         if (srcs.len == 0) return;
         if (srcs.len == 1) return bf.writeBlock(layer, first_blk, srcs[0]);
         try bf.ensureOpen();
@@ -314,6 +342,12 @@ pub const BlockFile = struct {
     pub fn readBlock(bf: *BlockFile, layer: usize, block: usize, dst: []u8) !void {
         if (dst.len != bf.block_bytes) return error.BadBlockSize;
         if (bf.fd < 0) return error.KvReadFailed;
+        if (comptime builtin.os.tag == .windows) {
+            const n = try bf.win_file.?.readPositionalAll(std.Io.Threaded.global_single_threaded.io(), dst, bf.offsetOf(layer, block));
+            if (n != dst.len) return error.KvReadFailed;
+            bf.reads += 1;
+            return;
+        }
         const off = bf.offsetOf(layer, block);
         var done: usize = 0;
         while (done < bf.block_bytes) {
@@ -514,7 +548,9 @@ test "BlockFile writes and reads 8 KiB O_DIRECT blocks cleanly and unlinks on de
         try std.testing.expectEqual(@as(u64, 2), bf.reads);
     }
     try std.testing.expect(has_path);
-    try std.testing.expect(std.c.open(@ptrCast(&saved_path), .{ .ACCMODE = .RDONLY }) < 0);
+    if (comptime builtin.os.tag == .windows) {
+        try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(std.testing.io, std.mem.sliceTo(&saved_path, 0), .{}));
+    } else try std.testing.expect(std.c.open(@ptrCast(&saved_path), .{ .ACCMODE = .RDONLY }) < 0);
 }
 
 test "BlockFile readBlocksBatch reads 130 random 8 KiB blocks bit for bit via io_uring or fallback" {

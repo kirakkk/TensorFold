@@ -655,6 +655,14 @@ reports the setting's own value, does not count as logging.
 | `TF_HEAT_HIGH` | release, tool, test | other |
 | `TF_HEAT_LOW` | release, tool, test | other |
 | `TF_HEAT_ROOT` | release, tool, test | loads |
+| `TF_HKV_DIR` | tool, test | writes-content |
+| `TF_HKV_GRAPHS` | tool, test | other |
+| `TF_HKV_HOT_TOKENS` | tool, test | other |
+| `TF_HKV_INDEX_MODE` | tool, test | other |
+| `TF_HKV_LAYER_MASK` | tool, test | other |
+| `TF_HKV_MODE` | tool, test | writes-content |
+| `TF_HKV_REFRESH_INTERVAL` | tool, test | other |
+| `TF_HKV_TRACE` | tool, test | logs |
 | `TF_HY4_COPIES` | release, tool, test | other |
 | `TF_HY4_DFLY` | release, tool, test | other |
 | `TF_HY4_DFLY_FP8_HEAD` | release, tool, test | other |

@@ -1,5 +1,5 @@
 //! Flash Next prefill_many on HIP: fresh prompts in packed passes, each left as its own pass leaves it.
-const std = @import("std");
+const std = @import("std"); // Modified by kirakkk for Windows HIP. See NOTICE.
 const hip = @import("hip");
 const lanes = @import("lanes");
 const lanes_hip = @import("lanes.zig");
@@ -22,7 +22,7 @@ pub fn prefillMany(ptr: *anyopaque, ss: []const *lanes.Stream) anyerror!bool {
     const f = Fx.of(ptr);
     states.settle(f);
     const e = f.e;
-    if (f.link != null or ss.len < 2 or ss.len > most) return false;
+    if (e.o.policy.hkv.mode != .off or f.link != null or ss.len < 2 or ss.len > most) return false;
     const m = &e.weights.model;
     var total_rows: usize = 0;
     for (ss) |s| total_rows += s.prompt().len;

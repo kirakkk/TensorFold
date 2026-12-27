@@ -97,7 +97,10 @@ pub fn admitWithPolicy(
         plan.streamBytes(c, world) catch return refuse(a, problem, "Flash Next's DeltaNet heads do not split over --tp {d}", .{world})
     else
         plan.tieredStreamBytes(c, world, 2, policy.kv_window, policy.kv_hot_blocks) catch return refuse(a, problem, "Flash Next's DeltaNet heads do not split over --tp {d}", .{world});
-    const most = plan.Fit.window(room, w.device(rank), scratch_bytes, token, stream);
+    const most = if (policy.hkv.mode != .off)
+        plan.hkvWindow(c, policy, room -| w.device(rank) -| scratch_bytes) catch return refuse(a, problem, "HKV needs a supported QSA layer and shape", .{})
+    else
+        plan.Fit.window(room, w.device(rank), scratch_bytes, token, stream);
     return .{ .spec = spec, .weights = w.device(rank), .host = w.host, .most = most, .fits = most >= window };
 }
 
@@ -247,11 +250,6 @@ fn checkExl3(a: std.mem.Allocator, gpa: std.mem.Allocator, io: std.Io, c: *const
     }
 }
 
-/// The positions a stream holds: the window and a verify's rows past it, on 64.
-fn capacity(window: usize) usize {
-    return std.mem.alignForward(usize, window + cache.max_window + 1, 64);
-}
-
 fn engineOf(
     gpa: std.mem.Allocator,
     io: std.Io,
@@ -267,10 +265,11 @@ fn engineOf(
         .group = dev.group,
         .startup = steps,
         .policy = dev.policy,
-        .capacity = capacity(o.window),
+        .capacity = cache.capacity(o.window),
+        .logical_window = o.window,
         .chunk = @max(dev.policy.prefill_step, dev.policy.fill_rows),
         .fallback = if (dev.fallback_step) |s| @max(s, dev.policy.fill_rows) else null,
-        .want = @max(o.streams, 1),
+        .want = if (dev.policy.hkv.mode != .off) 1 else @max(o.streams, 1),
         .vision = if (@hasField(@TypeOf(o), "vision")) o.vision else null,
     });
 }
@@ -316,11 +315,12 @@ fn prepare(
     );
     const room = pool.room(hip.usage(false).device);
     const has_drafter = @hasField(@TypeOf(o), "drafter") and o.drafter != null;
-    const per = e.streamBytesFor(capacity(mine.window), !has_drafter);
+    const per = e.streamBytesFor(cache.capacity(mine.window), !has_drafter);
     var local_fit: u64 = room / per;
+    if (dev.policy.hkv.mode != .off) local_fit = @min(1, local_fit);
     var why: []const u8 = std.fmt.allocPrint(a, "{d:.2} GiB of VRAM a stream, {d:.2} GiB left", .{ gibs(per), gibs(room) }) catch "";
     if (dev.policy.kv != .device) {
-        const cap = capacity(mine.window);
+        const cap = cache.capacity(mine.window);
         const host_per = plan.tieredHostBytes(&e.cfg, mine.world, e.act.size(), cap, dev.policy.kv == .host, e.o.policy.kv_host_mib) catch std.math.maxInt(u64);
         const host_avail = hostAvailableBytes(gpa, io);
         if (host_per > 0 and host_avail / host_per < local_fit) {
@@ -402,6 +402,13 @@ fn lanesOf(gpa: std.mem.Allocator, dev: hip.Device, o: anytype, p: Prepared, str
     errdefer fx.deinit();
     // the first stream's caches at load: a first prompt otherwise waits on allocating and clearing them
     try p.e.makeFirstSlot();
+    const first = &p.e.pool.slots.items[0].?;
+    if (first.hkv) |s| {
+        s.report("startup");
+    } else if (!first.layout.tiered) {
+        var buf: [1536]u8 = undefined;
+        std.debug.print("{s}\n", .{first.layout.flatStatsLine(p.window, &buf)});
+    }
     // kept prompt states live in host memory: --prompt-cache-gib, else 16 GiB (on shared pages, what the streams leave)
     fx.keepPrompts(promptCacheBytes(o.cache_gib, p.shared, p.room, p.per * streams));
     var why: [96]u8 = undefined;
@@ -421,7 +428,7 @@ fn lanesOf(gpa: std.mem.Allocator, dev: hip.Device, o: anytype, p: Prepared, str
             gibs(hip.usage(false).device),
             streams,
             if (streams == 1) "" else "s",
-            capacity(p.window),
+            cache.capacity(p.window),
             gibs(p.per),
             p.e.o.chunk,
             narrowed,
@@ -442,6 +449,8 @@ pub fn open(
     problem: *[]const u8,
 ) anyerror!Loaded {
     var steps: hip.Startup = .{ .link = if (dev.group) |g| g.link() else null };
+    if (dev.policy.hkv.mode != .off and (o.world != 1 or (o.fixed and o.streams > 1)))
+        return refuse(a, problem, "HKV requires --parallel 1 and --tp 1", .{});
     const p = try prepare(a, gpa, io, dev, dir, o, &steps, problem);
     errdefer p.e.deinit();
     if (p.fit < o.streams and o.fixed) return steps.refuseAll(
@@ -462,12 +471,13 @@ pub fn open(
     var unowned = d;
     errdefer if (unowned) |x| x.deinit();
     // the drafter's weights, scratch, shared prompt ring and each slot's compact tap + drafter rings come out of room
-    const cap = capacity(p.window);
+    const cap = cache.capacity(p.window);
     const per = if (d) |x| native_draft.streamBytes(p.e, cap, x) else p.per;
     const fit = if (d) |x| blk: {
         const room = (hip.admission.budget(gpa, io, p.e.ctx) catch |err| return steps.refuseAll(a, problem, "the native HIP engine cannot read the GPU's memory ({s})", .{@errorName(err)})).room(hip.usage(false).device);
         break :blk @min(p.fit, native_draft.fitStreams(room, p.e, cap, x));
     } else p.fit;
+    if (d != null and fit == 0) return steps.refuseAll(a, problem, "one Flash Next stream with DFlash2 does not fit at a {d}-token window, lower --context", .{p.window});
     if (fit < o.streams and o.fixed) return steps.refuseAll(a, problem, "--parallel {d} with the drafter does not fit at a {d}-token window ({d:.2} GiB of VRAM a stream with its draft taps): serve --parallel {d}, drop --drafter, or lower --context", .{ o.streams, p.window, gibs(per), fit });
     var p_fit = p;
     p_fit.per = per;

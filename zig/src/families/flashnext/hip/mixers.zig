@@ -342,17 +342,7 @@ pub fn sparse(
     return sparseFused(o, m, d, s, segs, layer, x, rows, dev_pos, host, staged, null);
 }
 
-/// Whether a prompt step's sparse attention takes the WMMA `qsa_prefill` path; tiered streams stage into flat K/V.
-pub fn qsaPrefill(o: Ops, m: *const model.Model, d: model.Dims, segs: []const forward.Seg, staged: ?Rows) bool {
-    if (o.window or !o.fused() or mrope.hasMedia(segs) or staged == null or d.rotary != 64) return false;
-    const act = @backingInt(m.act);
-    if (!o.l.fn_qsa_prefill_eligible(act, d.heads, d.kv_heads, d.head_dim, d.index_heads, d.index_dim, d.index_top)) return false;
-    if (m.kv_tier == .device) return true;
-    if (hip.vote.active_recorder != null or m.tier_flat.k == 0) return false;
-    for (segs) |g| if (g.c.tier == null or g.pos + g.tokens.len > m.tier_flat.cap) return false;
-    return true;
-}
-
+pub const qsaPrefill = qsa_prefill.eligible;
 /// `sparse`, with optional fused EXL3 pre-rotated `q/k/v/index` inputs and `attnGateRotIn + denseFusedHcWrite` on `o`.
 pub fn sparseFused(
     o_in: Ops,
@@ -369,7 +359,9 @@ pub fn sparseFused(
     fused_io: ?FusedIo,
 ) !Tensor {
     const o = o_in.exactDense();
-    if (decode_m5.canSparseBranched(o, m, d, s, segs, rows, staged, fused_io)) {
+    const hkv = if (segs[0].c.hkv) |session| session.get(layer) else null;
+    const compact = if (hkv) |l| l.layout.reduced() else false;
+    if (hkv == null and decode_m5.canSparseBranched(o, m, d, s, segs, rows, staged, fused_io)) {
         return decode_m5.sparseBranched(o, m, d, s, segs, layer, x, dev_pos, staged.?);
     }
     const hd = d.head_dim;
@@ -382,8 +374,12 @@ pub fn sparseFused(
         for (&outs, [_]model.Projection{ s.q, s.k, s.v, s.index }) |*t, p| t.* = try o.project(x, p, rows, false);
     }
     const qg, const keys, const values, const idx = outs;
+    if (hkv) |l| {
+        if (segs.len != 1) return error.HkvSingleStream;
+        try @import("hkv_attention.zig").begin(o, segs[0], l, idx);
+    }
     const graphed = o.window and staged != null;
-    if (qsaPrefill(o, m, d, segs, staged)) {
+    if (!compact and qsaPrefill(o, m, d, segs, staged)) {
         const o_width = d.heads * hd;
         const fuse_rot = fused_io != null and fused_io.?.hc_h != 0 and s.o.exl3 != null and !s.o.partial and
             hd == 256 and !(m.act == .bf16 and (hip.ops.exl3.useW4A8Dense(o, o_width) or hip.ops.exl3.useFp8Out(o, o_width)));
@@ -401,7 +397,7 @@ pub fn sparseFused(
     }
     const q32 = try o.arena.of(f32, rows * d.heads * hd);
     const iq = try o.arena.of(f32, rows * d.index_heads * di);
-    const fused_prep = o.l.fuse and graphed and fused_io == null and !mrope.hasMedia(segs) and
+    const fused_prep = !compact and o.l.fuse and graphed and fused_io == null and !mrope.hasMedia(segs) and
         hd == 256 and di == 128 and d.rotary == 64 and m.act != .f32 and
         ((qg.ptr | keys.ptr | values.ptr | idx.ptr) & 15) == 0;
     if (fused_prep and qsa_batch.canBatch(o, m, d, segs, rows, staged)) {
@@ -474,6 +470,10 @@ pub fn sparseFused(
     var off: usize = 0;
     for (segs) |g| {
         const n = g.tokens.len;
+        if (compact) {
+            try @import("hkv_attention.zig").attend(o, d, s, g, hkv.?, keys, values, dev_pos, q32, iq, att);
+            continue;
+        }
         const kv = g.c.sparse(layer);
         const cap = g.c.layout.cap;
         const pos = g.pos;

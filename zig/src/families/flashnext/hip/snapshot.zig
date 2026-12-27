@@ -70,6 +70,7 @@ fn regions(c: *const cache.Caches, at: usize, ratio: usize, out: *std.ArrayList(
 }
 
 pub const Saved = struct {
+    identity: @import("hkv_state.zig").Identity = .{},
     at: u32,
     pooled: usize,
     history: [2]i64,
@@ -181,12 +182,13 @@ fn saveFrom(
     pooled: usize,
     history: [2]i64,
 ) !*Saved {
+    if (!c.identity().permitsNative()) return error.SnapshotMismatch;
     const out = try gpa.create(Saved);
     errdefer gpa.destroy(out);
     const main = try copyOut(x, c, at, ratio, side, gpa);
     errdefer give(main, gpa);
     const h: []u8 = if (head) |hc| try copyOut(x, hc, at, ratio, null, gpa) else &.{};
-    out.* = .{ .at = @intCast(at), .pooled = pooled, .history = history, .main = main, .head = h };
+    out.* = .{ .identity = c.identity(), .at = @intCast(at), .pooled = pooled, .history = history, .main = main, .head = h };
     return out;
 }
 
@@ -201,6 +203,7 @@ fn restore(
     ratio: usize,
 ) !void {
     try s.synchronize();
+    if (!c.identity().restores(saved.identity)) return error.SnapshotMismatch;
     if (saved.at + 1 > c.layout.cap) return error.SnapshotTooLong;
     if (head != null and saved.head.len == 0) return error.SnapshotMismatch; // saved by a stream with no head
     try copyIn(x, c, saved.at, ratio, saved.main, gpa);

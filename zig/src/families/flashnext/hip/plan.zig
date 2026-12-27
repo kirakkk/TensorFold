@@ -317,7 +317,30 @@ pub fn admitTiered(
     };
 }
 
-/// What a rank needs at `window` positions for `streams` streams, past its weights and `scratch`, against `room`.
+/// Largest admitted context using each selected layer's physical layout and the same padding as the cache.
+pub fn hkvWindow(c: *const Config, policy: anytype, room: u64) !u64 {
+    const Layout = @import("hkv_state.zig").Layout;
+    if (c.kv_heads != 2 or c.head_dim != 256 or c.index_dim != 128 or c.index_heads != 4 or
+        c.index_ratio != 4 or c.index_budget != 2048 or c.index_kv_heads != 1) return error.HkvUnsupportedShape;
+    var selected: usize = 0;
+    var native: usize = 0;
+    for (0..c.layers) |i| {
+        if (try c.kind(i) != .sparse_attention) continue;
+        if (policy.hkv.selected(i)) selected += 1 else native += 1;
+    }
+    if (selected == 0) return error.HkvNoSparseLayer;
+    // Preserve the fixed non-QSA allowance. The final admission checks actual post-load scratch and GDN.
+    const fixed = try streamBytes(c, 1) - (native + selected + effectiveMtp(c)) * 12 * 256;
+    var lo: usize = 0;
+    var hi: usize = std.math.maxInt(i32);
+    while (lo < hi) {
+        const mid = lo + (hi - lo + 1) / 2;
+        const layout = Layout.of(policy, @import("cache.zig").capacity(mid));
+        if (fixed + native * layout.baseline() + selected * layout.bytes() <= room) lo = mid else hi = mid - 1;
+    }
+    return lo;
+}
+
 pub const Fit = struct {
     weights: u64,
     lanes: u64,

@@ -51,10 +51,69 @@ pub const Path = struct {
     }
 };
 
+pub const HkvGraphs = enum { off, drafter, nonrefresh };
+
+pub const Hkv = struct {
+    mode: enum { off, shadow, bf16, int8 } = .off,
+    // Explicit HKV opt-in, independent of the generic graphs switch (forced off for HKV).
+    graphs: HkvGraphs = .off,
+    index_mode: enum { bf16, int8 } = .bf16,
+    hot_tokens: u32 = 512,
+    refresh_interval: u32 = 32,
+    layer_mask: ?u64 = null,
+    dir: Path = .{},
+    trace: Path = .{},
+
+    pub fn selected(h: Hkv, layer: usize) bool {
+        if (h.mode == .off) return false;
+        const mask = h.layer_mask orelse return true;
+        return layer < 64 and (mask >> @intCast(layer)) & 1 != 0;
+    }
+
+    pub fn reduced(h: Hkv) bool {
+        return h.mode == .bf16 or h.mode == .int8;
+    }
+
+    fn set(h: *Hkv, key: []const u8, v: []const u8) Policy.Error!void {
+        const eq = std.mem.eql;
+        if (eq(u8, key, "mode")) {
+            h.mode = try Policy.parseEnum(@TypeOf(h.mode), v);
+        } else if (eq(u8, key, "graphs")) {
+            h.graphs = try Policy.parseEnum(@TypeOf(h.graphs), v);
+        } else if (eq(u8, key, "index_mode")) {
+            h.index_mode = try Policy.parseEnum(@TypeOf(h.index_mode), v);
+        } else if (eq(u8, key, "dir")) {
+            try h.dir.set(v);
+        } else if (eq(u8, key, "trace")) {
+            try h.trace.set(v);
+        } else if (eq(u8, key, "hot_tokens")) {
+            h.hot_tokens = std.fmt.parseInt(u32, v, 10) catch return error.BadValue;
+            if (h.hot_tokens == 0 or h.hot_tokens % 4 != 0) return error.BadValue;
+        } else if (eq(u8, key, "refresh_interval")) {
+            h.refresh_interval = std.fmt.parseInt(u32, v, 10) catch return error.BadValue;
+            if (h.refresh_interval == 0 or h.refresh_interval > 2048) return error.BadValue;
+        } else if (eq(u8, key, "layer_mask")) {
+            if (eq(u8, v, "all")) {
+                h.layer_mask = null;
+            } else {
+                var mask: u64 = 0;
+                var it = std.mem.splitAny(u8, v, "+:,");
+                while (it.next()) |s| {
+                    const id = std.fmt.parseInt(u6, s, 10) catch return error.BadValue;
+                    mask |= @as(u64, 1) << id;
+                }
+                if (mask == 0) return error.BadValue;
+                h.layer_mask = mask;
+            }
+        } else return error.UnknownKey;
+    }
+};
+
 pub const Policy = struct {
     /// Where sparse-attention KV blocks live: all on device (default, zero overhead), mapped host RAM, or NVMe-backed.
     pub const KvTier = enum { device, host, nvme };
 
+    hkv: Hkv = .{},
     matrix: Choice = .auto,
     attention: Attention = .auto,
     kernels: Pick = .auto,
@@ -180,6 +239,8 @@ pub const Policy = struct {
     }
 
     fn set(p: *Policy, key: []const u8, value: []const u8) Error!void {
+        if (std.mem.eql(u8, key, "hkv")) return p.hkv.set("mode", value);
+        if (std.mem.startsWith(u8, key, "hkv_")) return p.hkv.set(key[4..], value);
         const eql = std.mem.eql;
         if (eql(u8, key, "matrix")) p.matrix = try parseEnum(Choice, value) else if (eql(u8, key, "attention")) p.attention = try parseEnum(Attention, value) else if (eql(u8, key, "kernels")) p.kernels = try parseEnum(Pick, value) else if (eql(u8, key, "graphs")) p.graphs = try parseEnum(Choice, value) else if (eql(u8, key, "stream")) p.stream = try parseEnum(Pick, value) else if (eql(u8, key, "gemm")) p.gemm = try parseEnum(Pick, value) else if (eql(u8, key, "fuse")) p.fuse = try parseEnum(Pick, value) else if (eql(u8, key, "exl3_int8")) p.exl3_int8 = try parseEnum(Exl3Int8, value) else if (eql(u8, key, "exl3_fp8")) p.exl3_fp8 = try parseEnum(Exl3Fp8, value) else if (eql(u8, key, "hc_i8")) p.hc_i8 = try parseEnum(HcI8, value) else if (eql(u8, key, "gdn_state")) p.gdn_state = try parseEnum(GdnState, value) else if (eql(u8, key, "qsa_fp8")) p.qsa_fp8 = try parseEnum(QsaFp8, value) else if (eql(u8, key, "head_screen")) p.head_screen = try parseEnum(HeadScreen, value) else if (eql(u8, key, "ple_table")) p.ple_table = try parseEnum(PleTable, value) else if (eql(u8, key, "ple_io")) p.ple_io = try parseEnum(PleIo, value) else if (eql(u8, key, "prefill_step")) {
             p.prefill_step = std.fmt.parseInt(u32, value, 10) catch return error.BadValue;
@@ -228,6 +289,9 @@ pub const Policy = struct {
         if (p.head_screen != .off) try w.print(",head_screen={t}", .{p.head_screen});
         if (p.prefill_ramp != 2048) try w.print(",prefill_ramp={d}", .{p.prefill_ramp});
         if (p.graph_fail >= 0) try w.print(",graph_fail={d}", .{p.graph_fail});
+        if (p.hkv.mode != .off) try w.print(",hkv={s},hkv_hot_tokens={d},hkv_refresh_interval={d},hkv_index_mode={s},hkv_graphs={s}", .{
+            @tagName(p.hkv.mode), p.hkv.hot_tokens, p.hkv.refresh_interval, @tagName(p.hkv.index_mode), @tagName(p.hkv.graphs),
+        });
         if (p.rccl_lib.slice()) |path| try w.print(",rccl_lib={s}", .{path});
         try w.print("; mtp drafts {d} under {d}, {d} snapshots", .{ p.mtp.drafts, p.mtp.confidence, p.slots });
     }
@@ -320,6 +384,22 @@ pub const Policy = struct {
         if (env.get("TF_POLICY")) |text| {
             notes.add("TF_POLICY={s}; ", .{text});
             try p.apply(text);
+        }
+        if (env.get("TF_HKV_MODE")) |v| try p.hkv.set("mode", v);
+        if (env.get("TF_HKV_DIR")) |v| try p.hkv.set("dir", v);
+        if (env.get("TF_HKV_HOT_TOKENS")) |v| try p.hkv.set("hot_tokens", v);
+        if (env.get("TF_HKV_REFRESH_INTERVAL")) |v| try p.hkv.set("refresh_interval", v);
+        if (env.get("TF_HKV_INDEX_MODE")) |v| try p.hkv.set("index_mode", v);
+        if (env.get("TF_HKV_LAYER_MASK")) |v| try p.hkv.set("layer_mask", v);
+        if (env.get("TF_HKV_TRACE")) |v| try p.hkv.set("trace", v);
+        if (env.get("TF_HKV_GRAPHS")) |v| try p.hkv.set("graphs", v);
+        if (p.hkv.graphs != .off and !p.hkv.reduced()) return error.BadValue;
+        if (p.hkv.graphs == .nonrefresh and p.hkv.mode != .int8) return error.BadValue;
+        if (p.hkv.mode != .off) {
+            if (p.kv != .device or (p.hkv.mode != .int8 and p.hkv.index_mode == .int8)) return error.BadValue;
+            p.graphs = .off;
+            p.mtp.drafts = 0;
+            p.slots = 0;
         }
         return p;
     }

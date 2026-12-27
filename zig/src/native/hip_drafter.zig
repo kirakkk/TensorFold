@@ -22,6 +22,11 @@ pub fn groupRefusal(a: Allocator, o: api.Open) ?[]const u8 {
     return null;
 }
 
+/// HKV is restricted to target QSA layers. DFlash2 owns separate sliding KV rings.
+pub fn hkvRefusal(comptime F: type, o: api.Open, policy: @import("hip").Policy) ?[]const u8 {
+    return if (policy.hkv.mode != .off and (F != flashnext.native or o.tp != 1)) "HKV requires single-rank Flash Next" else null;
+}
+
 /// Why a HIP family without a DFlash2 drafter refuses --drafter.
 fn familyRefusal(comptime F: type) []const u8 {
     const what = if (@hasDecl(F, "model_type")) F.model_type ++ " checkpoints load" else "this family loads";
@@ -223,6 +228,26 @@ test "a drafter that cannot attach frees the model once and says why; a failed m
     var failing: std.testing.FailingAllocator = .init(arena.allocator(), .{ .fail_index = 0 });
     try std.testing.expectError(error.OutOfMemory, attach(failing.allocator(), std.testing.allocator, loaded, drafted, &problem));
     try std.testing.expectEqual(@as(u32, 0), frees); // the caller's errdefer frees it, once
+}
+
+test "draft sources: HKV admits the external Flash Next 4-bit drafter with internal MTP disabled" {
+    const Policy = @import("hip").Policy;
+    var o: api.Open = .{ .dir = "d", .model_type = "qwen4_exp", .drafter = "DFlash2", .drafter_bits = 4 };
+    for ([_][]const u8{ "hkv=bf16", "hkv=int8,hkv_index_mode=int8", "hkv=bf16,hkv_graphs=drafter", "hkv=int8,graphs=off,hkv_graphs=nonrefresh" }) |flags| {
+        var notes: Policy.Notes = .{};
+        const policy = try Policy.resolve(flags, .none, &notes);
+        try std.testing.expect(policy.mtp.drafts == 0 and policy.graphs == .off);
+        try std.testing.expect(flagRefused(flashnext.native, o) == null);
+        try std.testing.expect(groupRefusal(std.testing.allocator, o) == null);
+        try std.testing.expect(hkvRefusal(flashnext.native, o, policy) == null);
+        try std.testing.expectEqualStrings("DFlash2", drafterOf(o).?);
+        try std.testing.expect(hkvRefusal(qwen35.native, o, policy) != null);
+        var group = o;
+        group.tp = 2;
+        try std.testing.expect(hkvRefusal(flashnext.native, group, policy) != null);
+    }
+    o.drafts = false;
+    try std.testing.expect(drafterOf(o) == null);
 }
 
 test "draft sources: HIP names the DFlash2 drafter --drafter attached; without one the line is unchanged" {

@@ -1,5 +1,5 @@
 //! An EXL3 checkpoint's admission on HIP before anything loads: one rank, the index's names, its bytes on the card.
-const std = @import("std");
+const std = @import("std"); // Modified by kirakkk for Windows HIP. See NOTICE.
 const config = @import("../config.zig");
 const plan = @import("plan.zig");
 const tensors = @import("tensors.zig");
@@ -75,13 +75,13 @@ pub fn admitWithPolicy(
         try plan.streamBytes(c, 1)
     else
         try plan.tieredStreamBytes(c, 1, 2, policy.kv_window, policy.kv_hot_blocks);
-    const most = plan.Fit.window(room, weights, scratch, token, stream);
+    const most = if (policy.hkv.mode == .off) plan.Fit.window(room, weights, scratch, token, stream) else try plan.hkvWindow(c, policy, room -| weights -| scratch);
     return .{ .weights = weights, .host = host, .most = most, .fits = most >= window };
 }
 
-fn exl3Index(a: std.mem.Allocator, c: *const config.Config, drop: ?[]const u8) ![]const u8 {
+pub fn exl3Index(a: std.mem.Allocator, c: *const config.Config, drop: ?[]const u8, bytes: u64) ![]const u8 {
     var out: std.ArrayList(u8) = .empty;
-    try out.appendSlice(a, "{\"metadata\": {\"total_size\": 20098006588}, \"weight_map\": {");
+    try out.print(a, "{{\"metadata\": {{\"total_size\": {d}}}, \"weight_map\": {{", .{bytes});
     const top = [_][]const u8{ stems.embed ++ ".weight", stems.lm_head ++ ".trellis", stems.mixer ++ ".hc_norm.weight" };
     for (top) |n| try out.print(a, "\"{s}\": \"m.safetensors\",", .{n});
     var buf: [128]u8 = undefined;
@@ -111,14 +111,14 @@ test "EXL3 admission: the 4.08 bpw checkpoint fits a 32 GB card at 4096 position
     var c = try config.parse(std.testing.allocator, @embedFile("../fixtures/config.json"));
     defer c.deinit();
     const gib: u64 = 1 << 30;
-    const idx = try exl3Index(a, &c, null);
+    const idx = try exl3Index(a, &c, null, 20098006588);
     var missing: []const u8 = "";
     const v = try admit(a, &c, idx, 1, 4096, 29 * gib, 2 * gib, &missing);
     try std.testing.expect(v.fits and v.weights == 20098006588 and v.host > 30 * gib);
     try std.testing.expect(!(try admit(a, &c, idx, 1, 4096, 20 * gib, 2 * gib, &missing)).fits);
     try std.testing.expectError(error.Exl3OneRank, admit(a, &c, idx, 2, 4096, 29 * gib, 2 * gib, &missing));
     const name = "model.language_model.layers.3.mlp.gate.weight";
-    const gone = try exl3Index(a, &c, name);
+    const gone = try exl3Index(a, &c, name, 20098006588);
     try std.testing.expectError(error.MissingExl3Tensor, admit(a, &c, gone, 1, 4096, 29 * gib, 2 * gib, &missing));
     try std.testing.expectEqualStrings(name, missing);
 }

@@ -1,5 +1,5 @@
 //! Zero-copy host-pinned Q8_0 n-gram table: 2 MiB THP anonymous copy via `hipHostRegister`, 0 table bytes in VRAM.
-const std = @import("std");
+const std = @import("std"); // Modified by kirakkk for Windows HIP. See NOTICE.
 const builtin = @import("builtin");
 const core = @import("core");
 const hip = @import("hip");
@@ -56,7 +56,7 @@ pub const Pin = struct {
         self.shard_words.free();
         for (self.pins) |*p| p.unregister();
         self.gpa.free(self.pins);
-        for (self.owned_maps) |m| std.posix.munmap(m);
+        if (comptime builtin.os.tag == .linux) for (self.owned_maps) |m| std.posix.munmap(m);
         self.gpa.free(self.owned_maps);
         self.gpa.destroy(self);
     }

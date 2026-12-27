@@ -70,6 +70,7 @@ pub const Seg = struct {
     c: *cache.Caches,
     tokens: []const u32,
     pos: usize,
+    hkv_call: @import("hkv_select.zig").Call = .user_append,
     marks: []const Mark = &.{},
     media: ?media_mod.MediaView = null,
 };
@@ -158,11 +159,13 @@ pub fn stage(m: *const model.Model, host: *Host, segs: []const Seg, window: bool
     var rows: usize = 0;
     for (segs) |g| rows += g.tokens.len;
     const pinned = host.ple_pin != null;
+    // One extra device word shares the pinned position upload. Only admitted HKV graphs consume it.
+    const hkv = if (window and segs.len == 1) segs[0].c.hkv else null;
     const n16 = if (pinned) 0 else rows * ngram.heads;
     var n_qsa: usize = 0;
     var batch_qsa = window and segs.len > 1 and rows == segs.len and m.kv_tier == .device;
     if (batch_qsa) {
-        for (segs) |g| if (g.tokens.len != 1 or g.c.tier != null or g.c.layout.tiered) {
+        for (segs) |g| if (g.tokens.len != 1 or g.c.tier != null or g.c.hkv != null or g.c.layout.tiered) {
             batch_qsa = false;
             break;
         };
@@ -185,7 +188,7 @@ pub fn stage(m: *const model.Model, host: *Host, segs: []const Seg, window: bool
     var used: usize = 0;
     inline for (.{
         .{ "ids", rows * d.streams * 4 },
-        .{ "pos", rows * 4 },
+        .{ "pos", (rows + @as(usize, @intFromBool(hkv != null))) * 4 },
         .{ "ends", rows * 4 },
         .{ "complete", rows * 4 },
         .{ "local", n16 * 4 },
@@ -213,6 +216,7 @@ pub fn stage(m: *const model.Model, host: *Host, segs: []const Seg, window: bool
     const pos = ints(span, s.pos, rows);
     const ends = ints(span, s.ends, rows);
     const complete = ints(span, s.complete, rows);
+    if (hkv) |session| ints(span, s.pos, rows + 1)[rows] = @intCast((session.layers[0].work.refresh -| 1) / 4);
     if (taps_mod.capturePass(&m.taps, segs.len, rows, window)) taps_mod.stageRings(@as([*]u64, @ptrCast(@alignCast(span[s.rings..].ptr)))[0..rows], segs, if (!window) m.taps.prompt_ring else 0, m.taps.rowBytes(d.hidden));
     if (!pinned) for (ints(span, s.local, n16), 0..) |*x, i| {
         x.* = @intCast(i);
