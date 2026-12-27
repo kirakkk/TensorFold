@@ -1,3 +1,5 @@
+<!-- Modified by kirakkk for the Windows HIP and HorizonKV port. See NOTICE. -->
+
 <p align="center">
   <a href="https://ko-fi.com/ashxhart">Help Support TensorFold</a> ·
   <a href="https://x.com/tensorfold_dev">@tensorfold_dev on X</a>
@@ -9,9 +11,22 @@
 
 # TensorFold
 
-TensorFold serves language models from a Zig binary on Apple Silicon and NVIDIA GPUs.
-The engine reads checkpoints, tokenizes requests and runs Metal or CUDA kernels directly.
+TensorFold serves language models from a Zig binary on Apple Silicon, NVIDIA GPUs and, in this branch, AMD Radeon AI PRO R9700.
+The engine reads checkpoints, tokenizes requests and runs Metal, CUDA or HIP kernels directly.
 Serving needs no Python or MLX installation.
+
+### Windows 11 · Radeon AI PRO R9700 (gfx1201)
+
+[Build and run HorizonKV](docs/HORIZONKV_WINDOWS_R9700.md) · [中文指南和实测结果](docs/HORIZONKV_WINDOWS_R9700_ZH.md)
+
+This branch adds opt-in sparse QSA for Qwen4-35B-A3B EXL3 with 32K–1M context presets on one GPU.
+Start with the source build in the guide. The upstream installers below do not distribute this branch.
+The 1M preset admitted 960,000 input tokens. All eight facts appeared, but none in the required first eight lines.
+The guides separate retrieval quality, device memory and decode rate.
+
+Based on Ash Hart's TensorFold and [HorizonKV](https://github.com/ashhart/HKV), with
+[Jay Leaton's R9700 port](https://github.com/jayleaton/qwen4-35b-a3b-tensorfold/tree/09ad58c8ed8d79bdac98261b3f67f19c7f8245de).
+See [NOTICE](NOTICE) for credits and licensing.
 
 Building with a coding agent? Have it load the [contributor skill](docs/recipes/SKILL.md) and follow [CONTRIBUTING.md](CONTRIBUTING.md#contributing-with-agents).
 
