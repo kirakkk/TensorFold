@@ -1,3 +1,5 @@
+// Modified by kirakkk for the Windows HIP and HorizonKV port. See NOTICE.
+
 //! The weight formats behind one interface: a format module provides what `conforms` lists; nothing above names one.
 
 const std = @import("std");
@@ -19,6 +21,8 @@ pub const nvfp4 = @import("nvfp4.zig");
 /// AutoGPTQ v1 weights (4-bit symmetric groups of 128) and their fp64 reference; host only, as `fp8`.
 pub const gptq = @import("gptq.zig");
 pub const widen = @import("widen.zig");
+/// EXL3 trellis matrices on a device (no Format: the backend reads them as stored).
+pub const exl3 = @import("exl3.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -189,6 +193,8 @@ pub const Projection = struct {
     nvfp4: ?nvfp4.Matrix = null,
     /// ModelOpt FP8's matrix, the same way.
     fp8: ?fp8.Matrix = null,
+    /// An EXL3 trellis matrix (mul1), the same way.
+    exl3: ?exl3.Matrix = null,
 
     pub fn format(p: Projection) ?Format {
         const h = p.handle orelse return null;
@@ -245,4 +251,5 @@ test {
     _ = fp8;
     _ = nvfp4;
     _ = widen;
+    _ = exl3;
 }

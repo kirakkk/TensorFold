@@ -1,3 +1,5 @@
+// Modified by kirakkk for the Windows HIP and HorizonKV port. See NOTICE.
+
 
 #include <hip/hip_bfloat16.h>
 #include <hip/hip_fp16.h>
@@ -172,8 +174,8 @@ extern "C" __global__ void tf_conv_decode(const float* __restrict__ x, const flo
     }
     float sample = x[static_cast<long long>(batch) * channels + channel];
     acc += sample * row[kept];
-    float gate = 1.f / (1.f + expf(-acc));
-    y[(static_cast<long long>(batch) * channels) + channel] = acc * gate;
+    // silu as the prompt's conv rounds it (common.hpp's silu): a decode row's bits equal the prompt's
+    y[(static_cast<long long>(batch) * channels) + channel] = acc / (1.f + expf(-acc));
     for (int tap = 0; tap < kept - 1; ++tap) {
         state[(static_cast<long long>(batch) * kept + tap) * channels + channel] = history[tap + 1];
     }
@@ -195,8 +197,7 @@ extern "C" __global__ void tf_conv_rows(const float* __restrict__ x, const float
         for (int tap = 0; tap < kept; ++tap) acc += history[tap] * row[tap];
         float sample = x[static_cast<long long>(r) * channels + channel];
         acc += sample * row[kept];
-        float gate = 1.f / (1.f + expf(-acc));
-        y[static_cast<long long>(r) * channels + channel] = acc * gate;
+        y[static_cast<long long>(r) * channels + channel] = acc / (1.f + expf(-acc)); // as tf_conv_decode
         for (int tap = 0; tap < kept - 1; ++tap) history[tap] = history[tap + 1];
         if (kept > 0) history[kept - 1] = sample;
         if (states != nullptr) {

@@ -1,4 +1,6 @@
-//! Argmax and top-k of logits rows: one 1024-thread block a row.
+// Modified by kirakkk for the Windows HIP and HorizonKV port. See NOTICE.
+
+//! Argmax and top-k of logits rows: one 1024-thread block a row, or a wide row in parts.
 
 const Launcher = @import("../launches.zig").Launcher;
 const util = @import("util.zig");
@@ -66,4 +68,36 @@ pub fn tf_topk_rows(l: *const Launcher, logits: C, rows: c_int, n: c_int, ks: CI
     try a.add(ad(ids));
     try a.add(ad(values));
     try l.go(l.op.topk, dim(rows, 1, 1), dim(1024, 1, 1), 0, s, &a);
+}
+
+/// tf_topk_rows' picks in three launches: parts' bests, the candidates at or above their k-th, then the row's by rank.
+pub fn tf_topk_parts(l: *const Launcher, logits: C, rows: c_int, n: c_int, parts: c_int, ks: CI, stride: c_int, best: P, counts: I, cand_u: P, cand_b: P, ids: I, values: P, s: S) Error!void {
+    if (rows == 0) return;
+    var a: Args = .{};
+    try a.add(ad(logits));
+    try a.add(n);
+    try a.add(ad(ks));
+    try a.add(ad(best));
+    try a.add(ad(counts));
+    try l.go(l.op.topk_part, dim(parts, rows, 1), dim(256, 1, 1), 0, s, &a);
+    var b: Args = .{};
+    try b.add(ad(logits));
+    try b.add(n);
+    try b.add(ad(ks));
+    try b.add(ad(best));
+    try b.add(ad(counts));
+    try b.add(ad(cand_u));
+    try b.add(ad(cand_b));
+    try l.go(l.op.topk_filter, dim(parts, rows, 1), dim(256, 1, 1), 0, s, &b);
+    var c: Args = .{};
+    try c.add(ad(logits));
+    try c.add(n);
+    try c.add(ad(ks));
+    try c.add(ad(counts));
+    try c.add(ad(cand_u));
+    try c.add(ad(cand_b));
+    try c.add(stride);
+    try c.add(ad(ids));
+    try c.add(ad(values));
+    try l.go(l.op.topk_join, dim(rows, 1, 1), dim(1024, 1, 1), 0, s, &c);
 }

@@ -1,3 +1,5 @@
+// Modified by kirakkk for the Windows HIP and HorizonKV port. See NOTICE.
+
 //! Flash Next's tensors as the HIP loader reads them: names, shapes and centred norm storage.
 const std = @import("std");
 const Config = @import("../config.zig").Config;
@@ -10,7 +12,27 @@ pub const mixer = "language_model.model.hyper_connection_mixer";
 
 /// Decoder layer `i`'s stem.
 pub fn layer(buf: []u8, i: usize) ![]const u8 {
-    return std.fmt.bufPrint(buf, "language_model.model.layers.{d}", .{i});
+    return layerIn(buf, mlx, i);
+}
+
+/// The text model's stems: mlx-lm's `language_model.model`, or transformers' `model.language_model` (EXL3 keeps it).
+pub const Stems = struct { model: []const u8, embed: []const u8, lm_head: []const u8, mixer: []const u8 };
+pub const mlx: Stems = .{ .model = "language_model.model", .embed = embed, .lm_head = lm_head, .mixer = mixer };
+pub const transformers: Stems = .{
+    .model = "model.language_model",
+    .embed = "model.language_model.embed_tokens",
+    .lm_head = "lm_head",
+    .mixer = "model.language_model.hyper_connection_mixer",
+};
+
+/// Decoder layer `i`'s stem under `s`.
+pub fn layerIn(buf: []u8, s: Stems, i: usize) ![]const u8 {
+    return std.fmt.bufPrint(buf, "{s}.layers.{d}", .{ s.model, i });
+}
+
+/// A layer's routed expert `e` (transformers' `mlp.experts.E`, one matrix each) and its projection `which`.
+pub fn expert(buf: []u8, layer_stem: []const u8, e: usize, which: []const u8) ![]const u8 {
+    return std.fmt.bufPrint(buf, "{s}.mlp.experts.{d}.{s}", .{ layer_stem, e, which });
 }
 
 /// The MTP head's tensors (one decoder layer, `layer0`) as suffixes under the root `index.mtpRoot` names.

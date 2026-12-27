@@ -1,3 +1,5 @@
+// Modified by kirakkk for the Windows HIP and HorizonKV port. See NOTICE.
+
 //! The products on a projection of any format, dispatched on its tag; `affine*` are the MLX affine path behind them.
 const std = @import("std");
 
@@ -9,6 +11,7 @@ pub const DenseTile = @import("../launches/dense.zig").Tile;
 const registry = @import("core").registry;
 const Ops = @import("ops.zig").Ops;
 const counting = @import("../launches/util.zig").counting;
+const exl3 = @import("exl3.zig");
 const Error = t.Error;
 const Tensor = t.Tensor;
 const Affine = t.Affine;
@@ -33,6 +36,7 @@ fn affineOf(proj: Projection, h: mlx.Matrix) Affine {
 pub fn project(o: Ops, x: Tensor, proj: Projection, m: usize, f32_out: bool) Error!Tensor {
     if (proj.nvfp4) |h| return nvfp4Project(o, x, proj, h, m, f32_out);
     if (proj.fp8) |h| return fp8Project(o, x, proj, h, m, f32_out);
+    if (proj.exl3) |h| return exl3.project(o, x, proj, h, m, f32_out);
     switch (proj.handle orelse {
         return error.BadShape;
     }) {
@@ -55,6 +59,8 @@ pub fn project(o: Ops, x: Tensor, proj: Projection, m: usize, f32_out: bool) Err
                 try denseGemm(o, o.l.dense.serve, x, h.weight, out, m, proj.n, proj.k);
                 return out;
             },
+            // an EXL3 checkpoint's unquantized linears, kept in the fp16 they are stored in
+            .f16 => return exl3.plain(o, x, proj, h.weight, m, f32_out),
             else => {
                 return error.BadShape;
             },
@@ -85,6 +91,7 @@ pub fn projectSilu(o: Ops, x: Tensor, proj: Projection, m: usize, act: Tensor) E
 
 /// Up to four products of the same `m` rows in one launch; false, nothing launched, when no grouped tile takes them.
 pub fn projectGroup(o: Ops, x: Tensor, ps: []const Projection, m: usize, outs: []Tensor) Error!bool {
+    if (try exl3.projectGroup(o, x, ps, m, outs)) return true;
     var ws: [4]Affine = undefined;
     if (ps.len > ws.len) return false;
     // a decoded projection (NVFP4, FP8) has no grouped tile: false sends the caller to the plain product
@@ -248,6 +255,23 @@ pub fn embedRows(o: Ops, table: Projection, ids: u64, n: usize, out: Tensor) Err
         .dense => |h| try o.l.tf_embed_dense(p(h.weight), @backingInt(try kindOf(h.dtype)), @ptrFromInt(ids), int(n), int(table.k), p(out.ptr), @backingInt(out.kind), o.stream),
         .bf16 => |h| try o.l.tf_embed_dense(p(h.weight), @backingInt(t.Kind.bf16), @ptrFromInt(ids), int(n), int(table.k), p(out.ptr), @backingInt(out.kind), o.stream),
         // ModelOpt quantizes linear modules; an embedding table is BF16 or a float table in every checkpoint it writes
+    }
+}
+
+/// gather_rows with broadcast: `n` rows at `ids[r * id_stride]`, each written `copies` consecutive times into `out`.
+pub fn embedRowsCopies(o: Ops, table: Projection, ids: u64, n: usize, id_stride: usize, copies: usize, out: Tensor) Error!void {
+    return embedRowsCopiesStrided(o, table, ids, n, id_stride, copies, out, 0, 0);
+}
+
+/// `embedRowsCopies` with explicit output `(out_row_stride, out_stream_stride)` for padded planar streams.
+pub fn embedRowsCopiesStrided(o: Ops, table: Projection, ids: u64, n: usize, id_stride: usize, copies: usize, out: Tensor, out_row_stride: usize, out_stream_stride: usize) Error!void {
+    switch (table.handle orelse return error.BadShape) {
+        .mlx => |h| {
+            if (id_stride != copies or out_row_stride != 0 or out_stream_stride != 0) return error.BadShape;
+            return embedAffine(o, affineOf(table, h), ids, n * copies, out);
+        },
+        .dense => |h| try o.l.tf_embed_dense_copies_strided(p(h.weight), @backingInt(try kindOf(h.dtype)), @ptrFromInt(ids), int(n), int(id_stride), int(copies), int(table.k), p(out.ptr), @backingInt(out.kind), int(out_row_stride), int(out_stream_stride), o.stream),
+        .bf16 => |h| try o.l.tf_embed_dense_copies_strided(p(h.weight), @backingInt(t.Kind.bf16), @ptrFromInt(ids), int(n), int(id_stride), int(copies), int(table.k), p(out.ptr), @backingInt(out.kind), int(out_row_stride), int(out_stream_stride), o.stream),
     }
 }
 
@@ -489,7 +513,9 @@ fn nvfp4Project(o: Ops, x: Tensor, proj: Projection, h: quant.nvfp4.Matrix, m: u
 
 test "a grouped product declines both ModelOpt formats" {
     var arena = @import("../arena.zig").Arena.counting();
-    const o: Ops = .{ .l = undefined, .bf16 = true, .stream = null, .arena = &arena };
+    var l: launches.Launcher = undefined;
+    l.exl3_adapter = .{};
+    const o: Ops = .{ .l = &l, .bf16 = true, .stream = null, .arena = &arena };
     const x = Tensor{ .ptr = 0, .kind = .bf16 };
     const nv: Projection = .{ .n = 1024, .k = 2048, .nvfp4 = .{ .codes = 0, .scale = 0, .tables = .bf16, .global = 1 } };
     const fp: Projection = .{ .n = 1024, .k = 2048, .fp8 = .{ .codes = 0, .scale = 0 } };

@@ -1,3 +1,5 @@
+// Modified by kirakkk for the Windows HIP and HorizonKV port. See NOTICE.
+
 //! Draft depth by expected tokens a millisecond (Python family_depth.py DraftDepth and FamilyRounds._head_depth).
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -137,6 +139,9 @@ pub const Rule = struct {
     }
 
     fn draftHeadMs(r: *const Rule, drafts: i64) f64 {
+        if (drafts > 0 and r.k.hold_costs.len > 0) {
+            return holdMs(r.k.hold_costs, 1, if (r.k.fixed_draft_block) @as(i64, r.most_drafts) else drafts);
+        }
         const steps: f64 = if (r.k.fixed_draft_block) @floatFromInt(if (drafts > 0) r.most_drafts else 0) else @floatFromInt(drafts);
         return r.mtp_step_ms * steps;
     }
@@ -274,7 +279,7 @@ pub const Rule = struct {
         else
             try r.depth(who.*);
         if (who.forced) return 0;
-        if (d != 0 and probe.copy(probe.ptr, who)) return @intFromBool(!r.k.copy_first);
+        if (d != 0 and probe.copy(probe.ptr, who)) return if (r.k.copy_first) 0 else @min(d, r.k.copy_hold);
         return d;
     }
 
@@ -516,6 +521,15 @@ pub const Rule = struct {
     }
 
     fn headCost(r: *const Rule, depths: []const i64, batched: bool) f64 {
+        if (batched and r.k.hold_costs.len > 0) {
+            var active: usize = 0;
+            var deepest: i64 = 0;
+            for (depths) |d| if (d > 0) {
+                active += 1;
+                deepest = @max(deepest, d);
+            };
+            return if (active > 0) holdMs(r.k.hold_costs, active, deepest) else 0.0;
+        }
         var steps: i64 = 0;
         for (depths) |d| steps = if (batched) @max(steps, d) else steps + d;
         return r.sharedStepMs() * @as(f64, @floatFromInt(steps));

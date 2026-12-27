@@ -1,6 +1,6 @@
 //! The engines a native server opens on HIP: the GPU, its policy, the tensor-parallel group, round loop and lane host.
 
-const std = @import("std");
+const std = @import("std"); // Modified by kirakkk. See NOTICE.
 const hip = @import("hip");
 const api = @import("engine_api");
 const lanes = @import("lanes");
@@ -322,10 +322,13 @@ fn openWith(comptime F: type, a: Allocator, gpa: Allocator, io: std.Io, o: api.O
         .context_window = @intCast(offer.window orelse r.options.window),
         .prefill_step = F.prefill_step,
         .decode_share = o.decode_share,
+        .default_decode_share = 0.25, // as CUDA's #3397: long fills share with decoding streams, short prompts do not
         .policy = offer.policy orelse h.policy_line,
         .startup = loaded.startup,
         .draft_sources = hip_drafter.draftSources(o, wrapped.drafted),
         .structures = text and loaded.backend.vtable.first_masked != null,
+        .logprobs = text and loaded.backend.vtable.first_row != null,
+        .prompt_logprobs = text and loaded.backend.vtable.prompt_rows,
         .text_generation = text,
         .embeddings = offer.embeddings,
         .decides = offer.decides,
@@ -368,10 +371,7 @@ pub fn follow(a: Allocator, gpa: Allocator, io: std.Io, o: api.Open, problem: *[
                 else => |x| return x,
             };
             defer r.deinit(gpa);
-            F.follow(a, gpa, io, r.dev, o.dir, r.options, problem) catch |err| switch (err) {
-                error.Refused => return false,
-                else => |x| return x,
-            };
+            F.follow(a, gpa, io, r.dev, o.dir, r.options, problem) catch |err| return if (err == error.Refused) false else err;
             return true;
         }
     }
@@ -386,11 +386,10 @@ test "a HIP family declares replies without reasoning with `pub const reasoning 
     }));
 }
 
-test "the text families carry no offer, so the host gives them the empty one; GLM-OCR, Qwen3, Qwen3.5, dots.mocr and Parse offer through their Loaded" {
-    inline for (.{ flashnext.native, nemotron.native }) |F| {
-        const Loaded = @typeInfo(@typeInfo(@TypeOf(F.open)).@"fn".return_type.?).error_union.payload;
-        try std.testing.expect(!@hasField(Loaded, "offer"));
-    }
+test "the text families carry no offer, so the host gives them the empty one; Flash Next, GLM-OCR, Qwen3, Qwen3.5, dots.mocr and Parse offer through their Loaded" {
+    const NemLoaded = @typeInfo(@typeInfo(@TypeOf(nemotron.native.open)).@"fn".return_type.?).error_union.payload;
+    try std.testing.expect(!@hasField(NemLoaded, "offer"));
+    try std.testing.expect(@FieldType(flashnext.native.Loaded, "offer") == serve.Offer);
     try std.testing.expect(@FieldType(glm_ocr.native.Loaded, "offer") == serve.Offer);
     inline for (.{ "vision", "cache", "cache_capacity" }) |old| try std.testing.expect(!@hasField(glm_ocr.native.Loaded, old));
     try std.testing.expect(@FieldType(qwen3.native.Loaded, "offer") == serve.Offer);

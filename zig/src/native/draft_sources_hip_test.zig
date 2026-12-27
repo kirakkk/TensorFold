@@ -1,3 +1,5 @@
+// Modified by kirakkk for the Windows HIP and HorizonKV port. See NOTICE.
+
 //! HIP family metadata over inert host objects, without a HIP runtime or device.
 const std = @import("std");
 const check = @import("draft_sources_check.zig").check;
@@ -74,6 +76,7 @@ test "draft sources: HIP Flash Next checkpoint head and explicit zero" {
     e.o.capacity = 16;
     e.act = .bf16;
     b.e = &e;
+    b.timed = null;
     b.streams = 4;
     b.drafts = 3;
     e.weights.model.mtp = null;

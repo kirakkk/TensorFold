@@ -1,7 +1,11 @@
+// Modified by kirakkk for the Windows HIP and HorizonKV port. See NOTICE.
+
 //! The DFlash2 drafter's launches: tap gathers, its key ring, the dynamic conv and block attention (draft/draft.hip).
 
 const std = @import("std");
 const Launcher = @import("../launches.zig").Launcher;
+const kernels = @import("../kernels.zig");
+const exl3 = @import("exl3.zig");
 const Module = @import("../module.zig").Module;
 const Function = @import("../module.zig").Function;
 const util = @import("util.zig");
@@ -11,11 +15,16 @@ const Error = util.Error;
 const dim = util.dim;
 const cdiv = util.cdiv;
 const invalid = util.invalid;
+const gfx12_arch = std.mem.eql(u8, kernels.arch, "gfx1200") or std.mem.eql(u8, kernels.arch, "gfx1201");
 
 /// The drafter's head width, the keys a partial scores, and the partials a row: a window of 2048 and a block.
 pub const head = 128;
 pub const chunk = 256;
 pub const chunks = 9;
+/// Max hidden width supported by `tf_draft_dyn_conv_rms` (LDS row buffer).
+pub const dyn_conv_rms_max_d = 2048;
+/// Query heads of one key head a partial block scores (draft.hip kGroup).
+pub const head_group = 8;
 /// The most rows a gather takes by value, and the most block rows a mask's bits reach.
 pub const most_rows = 64;
 pub const mask_rows = 32;
@@ -50,6 +59,10 @@ pub const Fns = struct {
     mask_rows: Function,
     attn_partial: Function,
     attn_merge: Function,
+    absorb_kv: Function,
+    qk_rope: Function,
+    dyn_conv_rms: Function,
+    attn_wmma12: [2]Function,
 
     pub fn load(m: Module) Error!Fns {
         return .{
@@ -59,6 +72,10 @@ pub const Fns = struct {
             .mask_rows = try m.function("tf_draft_mask_rows"),
             .attn_partial = try m.function("tf_draft_attn_partial"),
             .attn_merge = try m.function("tf_draft_attn_merge"),
+            .absorb_kv = try m.function("tf_draft_absorb_kv"),
+            .qk_rope = try m.function("tf_draft_qk_rope"),
+            .dyn_conv_rms = try m.function("tf_draft_dyn_conv_rms"),
+            .attn_wmma12 = .{ try m.function("tf_draft_attn_wmma12_f16"), try m.function("tf_draft_attn_wmma12_bf16") },
         };
     }
 };
@@ -163,9 +180,102 @@ pub const Attention = struct {
     }
 };
 
+/// Fused absorb K RMSNorm+RoPE + ringPut(K, V) directly into RK, RV (head=128, rotary=128).
+pub fn absorbKv(l: *const Launcher, keys: u64, values: u64, k_norm: u64, pos: u64, kind: c_int, k_ring: u64, v_ring: u64, rows: usize, kv_heads: usize, pos0: u64, ring_rows: usize, theta: f32, eps: f32, s: S) Error!void {
+    if (rows == 0) return;
+    if (!ringPutFits(rows, kv_heads * head, pos0, ring_rows) or kv_heads == 0) return invalid("draft absorb kv");
+    var a: Args = .{};
+    try a.add(keys);
+    try a.add(values);
+    try a.add(k_norm);
+    try a.add(pos);
+    try a.add(kind);
+    try a.add(k_ring);
+    try a.add(v_ring);
+    try a.add(@as(c_int, @intCast(kv_heads)));
+    try a.add(@as(c_longlong, @intCast(pos0)));
+    try a.add(@as(c_int, @intCast(ring_rows)));
+    try a.add(theta);
+    try a.add(eps);
+    try l.go(l.draft.absorb_kv, dim(kv_heads, rows, 1), dim(32, 1, 1), 0, s, &a);
+}
+
+/// Fused Q + K RMSNorm+RoPE into fp32 q32/k32 in one launch (head=128, rotary=128).
+pub fn qkRope(l: *const Launcher, q: u64, k: u64, q_norm: u64, k_norm: u64, pos: u64, kind: c_int, q32: u64, k32: u64, rows: usize, heads: usize, kv_heads: usize, theta: f32, eps: f32, s: S) Error!void {
+    if (rows == 0) return;
+    if (heads == 0 or kv_heads == 0) return invalid("draft qk rope");
+    var a: Args = .{};
+    try a.add(q);
+    try a.add(k);
+    try a.add(q_norm);
+    try a.add(k_norm);
+    try a.add(pos);
+    try a.add(kind);
+    try a.add(q32);
+    try a.add(k32);
+    try a.add(@as(c_int, @intCast(heads)));
+    try a.add(@as(c_int, @intCast(kv_heads)));
+    try a.add(theta);
+    try a.add(eps);
+    try l.go(l.draft.qk_rope, dim(heads + kv_heads, rows, 1), dim(32, 1, 1), 0, s, &a);
+}
+
+/// Fused dynConv(+res) -> h_out + RMSNorm -> x_out (`skip_first` packs non-first rows of each block into x_out).
+pub fn dynConvRms(l: *const Launcher, x: u64, dyn: u64, base: u64, res: u64, norm_w: u64, h_out: u64, x_out: u64, kind: c_int, rows: usize, d: usize, group: usize, branch: usize, block_rows: usize, skip_first: bool, eps: f32, s: S) Error!void {
+    if (rows == 0) return;
+    if (!dynConvFits(d, group, branch, block_rows) or d == 0 or d > dyn_conv_rms_max_d or (skip_first and block_rows < 2))
+        return invalid("draft dyn conv rms");
+    var a: Args = .{};
+    try a.add(x);
+    try a.add(dyn);
+    try a.add(base);
+    try a.add(res);
+    try a.add(norm_w);
+    try a.add(h_out);
+    try a.add(x_out);
+    try a.add(kind);
+    try a.add(@as(c_int, @intCast(d)));
+    try a.add(@as(c_int, @intCast(group)));
+    try a.add(@as(c_int, @intCast(branch)));
+    try a.add(@as(c_int, @intCast(block_rows)));
+    try a.add(@as(c_int, if (skip_first) 1 else 0));
+    try a.add(eps);
+    try l.go(l.draft.dyn_conv_rms, dim(rows, 1, 1), dim(256, 1, 1), 0, s, &a);
+}
+
 /// Partials of every row's ring window and block rows, then their merge into out (rows, heads, 128) of `kind`.
 pub fn attention(l: *const Launcher, q: u64, kb: u64, vb: u64, mask: u64, segments: u64, kind: c_int, at: Attention, p: Partials, out: u64, s: S) Error!void {
+    return attentionWith(.auto, l, q, kb, vb, mask, segments, kind, at, p, out, s);
+}
+
+pub fn attentionWith(kernel: enum { auto, scalar }, l: *const Launcher, q: u64, kb: u64, vb: u64, mask: u64, segments: u64, kind: c_int, at: Attention, p: Partials, out: u64, s: S) Error!void {
     if (!at.check(mask != 0)) return invalid("draft attention");
+    const row_kv = at.rows * at.kv_heads;
+    if (kernel == .auto and gfx12_arch and l.fuse and (kind == 1 or kind == 2) and at.heads / at.kv_heads == head_group and
+        l.exl3.flags != 0 and row_kv <= exl3.Fns.flags_cap and ((q | kb | vb | p.o | out) & 15) == 0)
+    {
+        var wa: Args = .{};
+        try wa.add(q);
+        try wa.add(kb);
+        try wa.add(vb);
+        try wa.add(mask);
+        try wa.add(segments);
+        try wa.add(@as(c_int, @intCast(at.block_rows)));
+        try wa.add(@as(c_int, @intCast(at.heads)));
+        try wa.add(@as(c_int, @intCast(at.kv_heads)));
+        try wa.add(@as(c_int, @intCast(at.ring_rows)));
+        try wa.add(@as(c_int, @intCast(at.window)));
+        try wa.add(@as(c_int, @intCast(at.layer)));
+        try wa.add(@as(c_int, chunks));
+        try wa.add(p.m);
+        try wa.add(p.l);
+        try wa.add(p.o);
+        try wa.add(l.exl3.flags);
+        try wa.add(out);
+        const kidx: usize = if (kind == 2) 1 else 0;
+        try l.go(l.draft.attn_wmma12[kidx], dim(at.kv_heads, at.rows, chunks), dim(256, 1, 1), 0, s, &wa);
+        return;
+    }
     var a: Args = .{};
     try a.add(q);
     try a.add(kb);
@@ -182,7 +292,9 @@ pub fn attention(l: *const Launcher, q: u64, kb: u64, vb: u64, mask: u64, segmen
     try a.add(p.m);
     try a.add(p.l);
     try a.add(p.o);
-    try l.go(l.draft.attn_partial, dim(at.rows, at.heads, chunks), dim(128, 1, 1), 0, s, &a);
+    // a block scores up to `group` query heads of one key head, reading each key and value once for them
+    const groups = std.math.divCeil(usize, at.heads / at.kv_heads, head_group) catch unreachable;
+    try l.go(l.draft.attn_partial, dim(at.rows, at.kv_heads * groups, chunks), dim(128, 1, 1), 0, s, &a);
     var b: Args = .{};
     try b.add(p.m);
     try b.add(p.l);

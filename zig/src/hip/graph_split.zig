@@ -1,3 +1,5 @@
+// Modified by kirakkk for the Windows HIP and HorizonKV port. See NOTICE.
+
 //! A step recorded as graphs cut at its collectives: the collectives run between the graphs' replays, never inside one.
 const std = @import("std");
 const abi = @import("abi.zig");
@@ -23,9 +25,15 @@ pub const Call = struct {
     }
 };
 
-pub const Piece = union(enum) { graph: graph.Exec, call: Call };
+/// One host callback cut between recorded graphs (e.g. NVMe cold KV miss fill at a QSA layer).
+pub const HostCall = struct {
+    call: *const fn (*anyopaque, abi.Stream) anyerror!void,
+    ctx: *anyopaque,
+};
 
-/// A recorded step: its graphs and collectives in order, replayed on the stream it was recorded on.
+pub const Piece = union(enum) { graph: graph.Exec, call: Call, host: HostCall };
+
+/// A recorded step: its graphs, collectives and host cuts in order, replayed on the stream it was recorded on.
 pub const Split = struct {
     gpa: std.mem.Allocator,
     pieces: []Piece,
@@ -34,7 +42,7 @@ pub const Split = struct {
     pub fn deinit(s: *Split) void {
         for (s.pieces) |*p| switch (p.*) {
             .graph => |*x| x.deinit(),
-            .call => {},
+            .call, .host => {},
         };
         s.gpa.free(s.pieces);
         s.* = undefined;
@@ -44,6 +52,7 @@ pub const Split = struct {
         for (s.pieces) |p| switch (p) {
             .graph => |x| try x.launchOn(stream),
             .call => |c| try c.issue(s.comm orelse return error.CollectiveFailed, stream.handle),
+            .host => |h| try h.call(h.ctx, stream.handle),
         };
     }
 };
@@ -105,6 +114,23 @@ pub const Recorder = struct {
         errdefer x.deinit();
         try x.upload(r.stream);
         try r.pieces.append(r.gpa, .{ .graph = x });
+    }
+
+    /// Cuts the current graph, records a host callback to run on every replay, and begins the next graph.
+    pub fn cutHost(r: *Recorder, h: HostCall) !void {
+        if (r.failed) return error.CaptureCutFailed;
+        r.closePiece() catch |err| {
+            r.failed = true;
+            return err;
+        };
+        r.pieces.append(r.gpa, .{ .host = h }) catch |err| {
+            r.failed = true;
+            return err;
+        };
+        r.begin() catch |err| {
+            r.failed = true;
+            return err;
+        };
     }
 
     fn cut(ptr: *anyopaque, call: Call) collective.Error!void {

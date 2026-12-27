@@ -1,3 +1,5 @@
+// Modified by kirakkk for the Windows HIP and HorizonKV port. See NOTICE.
+
 //! Qwen3.5 / Qwen3.6 for the native server on HIP: the engine sized to GPU memory and the lane backend over it.
 const std = @import("std");
 const hip = @import("hip");
@@ -124,7 +126,7 @@ fn openDraft(gpa: std.mem.Allocator, io: std.Io, e: *Engine, dir: []const u8, st
     const c = try draft.config.Config.read(gpa, io, dir, draft.config.Target.of(e.model().spec));
     try e.setTaps(c.tapLayers());
     errdefer e.setTaps(&.{}) catch {};
-    return Draft.init(gpa, io, e, dir, @min(@max(streams, 1), draft.max_streams));
+    return Draft.init(gpa, io, @import("draft_target.zig").of(e), dir, @min(@max(streams, 1), draft.max_streams));
 }
 
 const Readouts = struct { cfg: @import("core").joint_schema.Config, bounds: hip.joint_schema.plan.Bounds };

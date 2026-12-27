@@ -1,3 +1,5 @@
+// Modified by kirakkk for the Windows HIP and HorizonKV port. See NOTICE.
+
 //! Layer 2's n-gram table: the hash of each token's row ids, and the mapped table a pass gathers its rows from.
 
 const std = @import("std");
@@ -349,6 +351,7 @@ pub const Ngram = struct {
     tables8: [max_shards]ple_fp8.Table = undefined,
     readers: [max_shards]ple_reader.Reader = undefined,
     read_mode: ple_reader.Mode = .mmap,
+    cache: ?*core.block_cache.BlockCache = null, // direct's blocks, shared by every shard's reader
     warm_ahead: bool = false,
     pool: ?*ple_pool.Pool = null, // the gather's parked workers (null: every row on the caller's thread)
     warmer: ?std.Thread = null, // warm's read-ahead thread until joined (waitWarm, deinit)
@@ -380,11 +383,8 @@ pub const Ngram = struct {
         g.format = if (modelopt) try ple_fp8.format(gpa, io, model_dir, wm, first) else .mlx;
         if (modelopt) {
             const k = try @import("sys").environment.read(?u32, "TF_FLASHNEXT_PLE_IO", null);
-            g.read_mode = if (k) |i| switch (i) {
-                0 => .mmap,
-                1 => .pread,
-                else => unreachable,
-            } else if (@import("builtin").os.tag == .linux) .pread else .mmap;
+            // the registry's words in Mode's order: mmap, pread, direct
+            g.read_mode = if (k) |i| @fromBackingInt(@intCast(i)) else if (@import("builtin").os.tag == .linux) .pread else .mmap;
         }
         g.warm_ahead = try @import("sys").environment.read(bool, "TF_FLASHNEXT_WARM_AHEAD", false);
         g.scale = switch (g.format) {
@@ -432,6 +432,7 @@ pub const Ngram = struct {
                 g.bits[shard] = b;
             }
         }
+        if (g.read_mode == .direct) try @import("cuda_ple_direct.zig").bind(&g);
         g.pool = try ple_pool.Pool.create(gpa, io);
         return g;
     }
@@ -439,6 +440,7 @@ pub const Ngram = struct {
     pub fn deinit(g: *Ngram) void {
         g.waitWarm();
         if (g.pool) |p| p.destroy();
+        if (g.cache) |c| c.destroy();
         for (g.files.items) |*o| o.close(g.gpa);
         g.files.deinit(g.gpa);
     }
@@ -492,7 +494,7 @@ pub const Ngram = struct {
             const row = out[i * dh ..][0..dh];
             switch (g.format) {
                 .mlx => try @import("cuda_tfq3.zig").dequantPleRow(g.bits[loc.shard], g.w[loc.shard], g.s[loc.shard], g.b[loc.shard], dh, loc.local, row),
-                .nvfp4, .fp8 => if (g.read_mode == .pread)
+                .nvfp4, .fp8 => if (g.read_mode != .mmap)
                     try g.readers[loc.shard].read(g.gpa, loc.local, row)
                 else if (g.format == .fp8)
                     try g.tables8[loc.shard].gather(&.{loc.local}, row)

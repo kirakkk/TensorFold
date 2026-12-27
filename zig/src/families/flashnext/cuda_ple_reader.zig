@@ -1,8 +1,11 @@
+// Modified by kirakkk for the Windows HIP and HorizonKV port. See NOTICE.
+
 //! Positional NVFP4 and FP8 row reads borrow the mapped shard's open file and use the shared exact dequantizers.
 const std = @import("std");
 const core = @import("core");
 const fp8 = @import("cuda_ple_fp8.zig");
-pub const Mode = enum { mmap, pread };
+/// mmap reads the mapping, pread the file through the page cache, direct past it into the shared block cache.
+pub const Mode = enum { mmap, pread, direct };
 /// A row's bytes in the shard file.
 pub const Span = struct { at: u64, len: u64 };
 pub const Reader = struct {
@@ -11,6 +14,9 @@ pub const Reader = struct {
     codes_at: u64,
     scales_at: u64,
     table: union(enum) { nvfp4: core.nvfp4_rows.Table, fp8: fp8.Table },
+    /// direct: the block cache rows come through and this shard's file in it (cuda_ple.zig binds both after load).
+    cache: ?*core.block_cache.BlockCache = null,
+    cache_file: usize = 0,
     pub fn init(file: *const core.safetensors.File, io: std.Io, table: core.nvfp4_rows.Table) Reader {
         const base = @intFromPtr(file.map.memory.ptr);
         return .{ .file = file.file, .io = io, .codes_at = @intFromPtr(table.codes.ptr) - base, .scales_at = @intFromPtr(table.scales.ptr) - base, .table = .{ .nvfp4 = table } };
@@ -46,8 +52,8 @@ pub const Reader = struct {
         defer if (size > stack.len) a.free(bytes);
         const codes = bytes[0..@intCast(at[0].len)];
         const scales = bytes[codes.len..];
-        if (try r.file.readPositionalAll(r.io, codes, at[0].at) != codes.len) return error.PleShortRead;
-        if (scales.len != 0 and try r.file.readPositionalAll(r.io, scales, at[1].at) != scales.len) return error.PleShortRead;
+        try r.fetch(codes, at[0].at);
+        if (scales.len != 0) try r.fetch(scales, at[1].at);
         switch (r.table) {
             .nvfp4 => |t| {
                 const local: core.nvfp4_rows.Table = .{ .codes = codes, .scales = scales, .width = t.width, .rows = 1, .global = t.global };
@@ -56,11 +62,16 @@ pub const Reader = struct {
             .fp8 => |t| fp8.decodeRow(t.lut, codes, out),
         }
     }
+    fn fetch(r: Reader, out: []u8, at: u64) !void {
+        if (r.cache) |c| return c.read(r.cache_file, at, out);
+        if (try r.file.readPositionalAll(r.io, out, at) != out.len) return error.PleShortRead;
+    }
     pub fn hint(r: Reader, row: usize) void {
         const rows = switch (r.table) {
             inline else => |t| t.rows,
         };
-        if (@import("builtin").os.tag != .linux or row >= rows) return;
+        // a direct reader leaves the page cache alone
+        if (@import("builtin").os.tag != .linux or row >= rows or r.cache != null) return;
         const linux = std.os.linux;
         for (r.spans(row)) |s| {
             if (s.len != 0) _ = linux.fadvise(r.file.handle, @intCast(s.at), @intCast(s.len), linux.POSIX_FADV.WILLNEED);

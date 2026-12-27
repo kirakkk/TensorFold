@@ -1,3 +1,5 @@
+// Modified by kirakkk for the Windows HIP and HorizonKV port. See NOTICE.
+
 // The DFlash2 drafter's kernels (cuda_draft*.zig's design): tap gathers, key ring, dynamic conv, block attention.
 
 #include "ops/common.hpp"
@@ -11,6 +13,7 @@ constexpr int kWaves = 4;    // waves a partial block, each a slice of its chunk
 constexpr int kSlice = kChunk / kWaves;
 constexpr int kPer = kSlice / 32;  // keys a lane scores
 constexpr int kDpl = kHead / 32;   // head dims a lane accumulates
+constexpr int kGroup = 8;          // query heads a partial block scores against one key head
 
 __device__ __forceinline__ float wave_sum(float x) {
 #pragma unroll
@@ -24,29 +27,34 @@ __device__ __forceinline__ float wave_max(float x) {
     return x;
 }
 
-// q (fp32, in LDS) dot one 16-bit key of `kind`, eight values a 16-byte load.
-__device__ __forceinline__ float dot16(const float* q, const uint16_t* k, int kind) {
-    float dot = 0.0f;
+// q (fp32 LDS rows, one a head) dot one 16-bit key of `kind`, eight values a 16-byte load, each value loaded once.
+__device__ __forceinline__ void dot16g(const float (*q)[kHead], const uint16_t* k, int kind, float (&dot)[kGroup]) {
+#pragma unroll
+    for (int g = 0; g < kGroup; ++g) dot[g] = 0.0f;
     for (int c = 0; c < kHead / 8; ++c) {
         const uint4 w = reinterpret_cast<const uint4*>(k)[c];
         const uint16_t* h = reinterpret_cast<const uint16_t*>(&w);
 #pragma unroll
-        for (int i = 0; i < 8; ++i) dot = fmaf(q[8 * c + i], load(h, kind, i), dot);
+        for (int i = 0; i < 8; ++i) {
+            const float kv = load(h, kind, i);
+#pragma unroll
+            for (int g = 0; g < kGroup; ++g) dot[g] = fmaf(q[g][8 * c + i], kv, dot[g]);
+        }
     }
-    return dot;
 }
 
-// q (fp32, in LDS) dot one fp32 key, four values a 16-byte load.
-__device__ __forceinline__ float dot32(const float* q, const float* k) {
-    float dot = 0.0f;
+// q (fp32 LDS rows, one a head) dot one fp32 key, four values a 16-byte load, each value loaded once.
+__device__ __forceinline__ void dot32g(const float (*q)[kHead], const float* k, float (&dot)[kGroup]) {
+#pragma unroll
+    for (int g = 0; g < kGroup; ++g) dot[g] = 0.0f;
     for (int c = 0; c < kHead / 4; ++c) {
         const float4 w = reinterpret_cast<const float4*>(k)[c];
-        dot = fmaf(q[4 * c + 0], w.x, dot);
-        dot = fmaf(q[4 * c + 1], w.y, dot);
-        dot = fmaf(q[4 * c + 2], w.z, dot);
-        dot = fmaf(q[4 * c + 3], w.w, dot);
+        const float kv[4] = {w.x, w.y, w.z, w.w};
+#pragma unroll
+        for (int i = 0; i < 4; ++i)
+#pragma unroll
+            for (int g = 0; g < kGroup; ++g) dot[g] = fmaf(q[g][4 * c + i], kv[i], dot[g]);
     }
-    return dot;
 }
 
 }  // namespace
@@ -115,36 +123,38 @@ __global__ void __launch_bounds__(256) tf_draft_mask_rows(const uint16_t* X, uin
     for (int c = threadIdx.x; c < D; c += blockDim.x) OUT[row * D + c] = X[source * D + c];
 }
 
-// 256 of row m's keys for head h (ring window, then block rows mask[m] keeps) into PM, PL, PO. Grid (rows, heads, 9).
+// 256 of row m's keys for kGroup heads of a key head, each key read once, into PM, PL, PO. Grid (rows, groups, 9).
 __global__ void __launch_bounds__(128)
 tf_draft_attn_partial(const float* Q, const float* KB, const uint16_t* VB, const unsigned* mask,
                       const DraftSegment* segments, int kind, int block_rows, int heads, int kv_heads, int W, int window,
                       int layer, float* PM, float* PL, float* PO) {
-    __shared__ float qs[kHead];
-    __shared__ float ps[kChunk];
-    __shared__ float wm[kWaves], wl[kWaves];
-    __shared__ float wo[kWaves][kHead];
+    __shared__ float qs[kGroup][kHead];
+    __shared__ float ps[kGroup][kChunk];
+    __shared__ float wm[kWaves][kGroup], wl[kWaves][kGroup];
+    __shared__ float wo[kWaves][kGroup][kHead];
     const int lane = threadIdx.x & 31, wave = threadIdx.x >> 5;
-    const int m = blockIdx.x, h = blockIdx.y, chunk = blockIdx.z;
+    const int m = blockIdx.x, chunk = blockIdx.z;
+    const int per_kv = heads / kv_heads, groups = (per_kv + kGroup - 1) / kGroup;
+    const int kvh = blockIdx.y / groups, h0 = kvh * per_kv + (blockIdx.y % groups) * kGroup;
+    const int ng = min(kGroup, kvh * per_kv + per_kv - h0);
     const int stream = m / block_rows, local = m % block_rows;
     const DraftSegment sg = segments[stream];
-    const int kvh = h / (heads / kv_heads), width = kv_heads * kHead;
+    const int width = kv_heads * kHead;
     const uint16_t* RK = reinterpret_cast<const uint16_t*>(sg.ring) + static_cast<long long>(layer) * 2 * W * width;
     const uint16_t* RV = RK + static_cast<long long>(W) * width;
     long long first = max(sg.begin, sg.position + local - window + 1);
     if (first > sg.position) first = sg.position;
     const int ring_keys = static_cast<int>(sg.position - first), keys = ring_keys + block_rows;
-    const long long slot = (static_cast<long long>(m) * heads + h) * kChunks + chunk;
-    if (chunk * kChunk >= keys) {  // past the row's keys: an empty partial, which the merge skips
-        if (threadIdx.x == 0) {
-            PM[slot] = -INFINITY;
-            PL[slot] = 0.0f;
+    auto slot_of = [&](int g) { return (static_cast<long long>(m) * heads + h0 + g) * kChunks + chunk; };
+    if (chunk * kChunk >= keys) {  // past the row's keys: empty partials, which the merge skips
+        if (threadIdx.x < ng) {
+            PM[slot_of(threadIdx.x)] = -INFINITY;
+            PL[slot_of(threadIdx.x)] = 0.0f;
         }
         return;
     }
     const unsigned seen = mask != nullptr ? mask[m] : 0u;
     const int start = chunk * kChunk + wave * kSlice, n = max(min(keys - start, kSlice), 0);  // this wave's keys
-    // key `index` is seen: a ring key, or a block row the mask keeps
     auto visible = [&](int index) {
         return index < ring_keys || mask == nullptr || ((seen >> (index - ring_keys)) & 1u) != 0;
     };
@@ -152,71 +162,99 @@ tf_draft_attn_partial(const float* Q, const float* KB, const uint16_t* VB, const
     auto block_row = [&](int index) {
         return (static_cast<long long>(stream * block_rows + index - ring_keys) * kv_heads + kvh) * kHead;
     };
-    for (int i = threadIdx.x; i < kHead; i += 32 * kWaves) qs[i] = Q[(static_cast<long long>(m) * heads + h) * kHead + i];
+    for (int i = threadIdx.x; i < kGroup * kHead; i += 32 * kWaves) {
+        const int g = i / kHead;
+        qs[g][i % kHead] = g < ng ? Q[(static_cast<long long>(m) * heads + h0 + g) * kHead + i % kHead] : 0.0f;
+    }
     __syncthreads();
-    float mx = -INFINITY, score[kPer];
+    float mx[kGroup], score[kGroup][kPer];
+#pragma unroll
+    for (int g = 0; g < kGroup; ++g) mx[g] = -INFINITY;
 #pragma unroll
     for (int j = 0; j < kPer; ++j) {
         const int e = lane + 32 * j, index = start + e;
-        score[j] = -INFINITY;
+#pragma unroll
+        for (int g = 0; g < kGroup; ++g) score[g][j] = -INFINITY;
         if (e >= n || !visible(index)) continue;
-        const float dot = index < ring_keys ? dot16(qs, RK + ring_row(index), kind) : dot32(qs, KB + block_row(index));
-        score[j] = dot * rsqrtf(static_cast<float>(kHead));
-        mx = fmaxf(mx, score[j]);
-    }
-    mx = wave_max(mx);
-    float sum = 0.0f;
+        float dot[kGroup];
+        if (index < ring_keys) dot16g(qs, RK + ring_row(index), kind, dot);
+        else dot32g(qs, KB + block_row(index), dot);
 #pragma unroll
-    for (int j = 0; j < kPer; ++j) {
-        const int e = lane + 32 * j;
-        const float p = e < n && visible(start + e) ? expf(score[j] - mx) : 0.0f;
-        ps[wave * kSlice + e] = p;
-        sum += p;
+        for (int g = 0; g < kGroup; ++g) {
+            score[g][j] = dot[g] * rsqrtf(static_cast<float>(kHead));
+            mx[g] = fmaxf(mx[g], score[g][j]);
+        }
     }
-    sum = wave_sum(sum);
+    float sum[kGroup];
+#pragma unroll
+    for (int g = 0; g < kGroup; ++g) {
+        mx[g] = wave_max(mx[g]);
+        sum[g] = 0.0f;
+#pragma unroll
+        for (int j = 0; j < kPer; ++j) {
+            const int e = lane + 32 * j;
+            const float p = e < n && visible(start + e) ? expf(score[g][j] - mx[g]) : 0.0f;
+            ps[g][wave * kSlice + e] = p;
+            sum[g] += p;
+        }
+        sum[g] = wave_sum(sum[g]);
+    }
     __syncthreads();
-    float o[kDpl];
+    float o[kGroup][kDpl];
 #pragma unroll
-    for (int i = 0; i < kDpl; ++i) o[i] = 0.0f;
+    for (int g = 0; g < kGroup; ++g)
+#pragma unroll
+        for (int i = 0; i < kDpl; ++i) o[g][i] = 0.0f;
     for (int e = 0; e < n; ++e) {
         const int index = start + e;
         if (!visible(index)) continue;
         const uint16_t* v = index < ring_keys ? RV + ring_row(index) : VB + block_row(index);
         const uint2 w = *reinterpret_cast<const uint2*>(v + lane * kDpl);
         const uint16_t* vh = reinterpret_cast<const uint16_t*>(&w);
-        const float p = ps[wave * kSlice + e];
+        float vf[kDpl];
 #pragma unroll
-        for (int i = 0; i < kDpl; ++i) o[i] = fmaf(p, load(vh, kind, i), o[i]);
-    }
-    if (lane == 0) {
-        wm[wave] = n > 0 ? mx : -INFINITY;
-        wl[wave] = n > 0 ? sum : 0.0f;
+        for (int i = 0; i < kDpl; ++i) vf[i] = load(vh, kind, i);
+#pragma unroll
+        for (int g = 0; g < kGroup; ++g) {
+            const float p = ps[g][wave * kSlice + e];
+#pragma unroll
+            for (int i = 0; i < kDpl; ++i) o[g][i] = fmaf(p, vf[i], o[g][i]);
+        }
     }
 #pragma unroll
-    for (int i = 0; i < kDpl; ++i) wo[wave][lane * kDpl + i] = o[i];
+    for (int g = 0; g < kGroup; ++g) {
+        if (lane == 0) {
+            wm[wave][g] = n > 0 ? mx[g] : -INFINITY;
+            wl[wave][g] = n > 0 ? sum[g] : 0.0f;
+        }
+#pragma unroll
+        for (int i = 0; i < kDpl; ++i) wo[wave][g][lane * kDpl + i] = o[g][i];
+    }
     __syncthreads();
-    if (wave != 0) return;
-    float top = -INFINITY;
+    for (int g = wave; g < ng; g += kWaves) {  // wave g's head: the one-head kernel's wave-0 join
+        float top = -INFINITY;
 #pragma unroll
-    for (int w = 0; w < kWaves; ++w)
-        if (wl[w] > 0.0f) top = fmaxf(top, wm[w]);
-    float total = 0.0f, out[kDpl];
+        for (int w = 0; w < kWaves; ++w)
+            if (wl[w][g] > 0.0f) top = fmaxf(top, wm[w][g]);
+        float total = 0.0f, out[kDpl];
 #pragma unroll
-    for (int i = 0; i < kDpl; ++i) out[i] = 0.0f;
+        for (int i = 0; i < kDpl; ++i) out[i] = 0.0f;
 #pragma unroll
-    for (int w = 0; w < kWaves; ++w) {
-        if (wl[w] == 0.0f) continue;
-        const float scale = expf(wm[w] - top);
-        total = fmaf(wl[w], scale, total);
+        for (int w = 0; w < kWaves; ++w) {
+            if (wl[w][g] == 0.0f) continue;
+            const float scale = expf(wm[w][g] - top);
+            total = fmaf(wl[w][g], scale, total);
 #pragma unroll
-        for (int i = 0; i < kDpl; ++i) out[i] = fmaf(wo[w][lane * kDpl + i], scale, out[i]);
+            for (int i = 0; i < kDpl; ++i) out[i] = fmaf(wo[w][g][lane * kDpl + i], scale, out[i]);
+        }
+        const long long slot = slot_of(g);
+        if (lane == 0) {
+            PM[slot] = total > 0.0f ? top : -INFINITY;
+            PL[slot] = total;
+        }
+#pragma unroll
+        for (int i = 0; i < kDpl; ++i) PO[slot * kHead + lane * kDpl + i] = out[i];
     }
-    if (lane == 0) {
-        PM[slot] = total > 0.0f ? top : -INFINITY;
-        PL[slot] = total;
-    }
-#pragma unroll
-    for (int i = 0; i < kDpl; ++i) PO[slot * kHead + lane * kDpl + i] = out[i];
 }
 
 // Row m's nine partials for head h merged and normalized into OUT (rows, heads, 128) of `kind`. Grid (rows, heads).
@@ -242,3 +280,5 @@ tf_draft_attn_merge(const float* PM, const float* PL, const float* PO, int heads
 }
 
 }  // extern "C"
+
+#include "draft_fused.hpp"

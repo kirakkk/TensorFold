@@ -1,3 +1,5 @@
+// Modified by kirakkk for the Windows HIP and HorizonKV port. See NOTICE.
+
 //! The prompt cache's hooks for Flash Next's lanes: a kept state's bytes, its save, restore and drop on every rank.
 const std = @import("std");
 const cache = @import("cache.zig");
@@ -58,6 +60,7 @@ pub fn save(ptr: *anyopaque, owner: ?*anyopaque, at: u32) anyerror!pc.Saved {
     const f = Fx.of(ptr);
     const lane: *Lane = @ptrCast(@alignCast(owner orelse return error.NoOwner));
     const head = if (lane.head) |*h| h else null;
+    if (f.marked == null) try f.e.flushPending(&lane.caches);
     const saved = if (f.marked) |mk| if (mk.at == at)
         try snapshot.saveMarked(f.gpa, f.copy(), f.e.stream, &lane.caches, head, at, f.e.cfg.index_ratio, mk.side, mk.history)
     else
@@ -78,6 +81,7 @@ pub fn restore(ptr: *anyopaque, owner: ?*anyopaque, saved: pc.Saved) anyerror!vo
         f.e.stopped = true;
         return err;
     };
+    if (f.e.anchor) |st| st.resetSlot(lane.caches.id);
     snapshot.restoreAgreed(
         f.gpa,
         f.copy(),

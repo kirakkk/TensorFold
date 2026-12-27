@@ -1,37 +1,16 @@
+// Modified by kirakkk for the Windows HIP and HorizonKV port. See NOTICE.
+
 //! HIP, built only with -Dhip=true: admission tests in `test`, GPU steps; options on every target (#1165).
 const std = @import("std");
 const builtin = @import("builtin");
 const caps = @import("../src/hip/caps.zig");
 const exlr8_build = @import("exlr8.zig");
 const LazyPath = std.Build.LazyPath;
-/// Some HIP SDKs ship only `hipcc.bat`, which CreateProcess cannot start: run it through `cmd /c call`.
-fn hipccRun(b: *std.Build, hipcc: []const u8, args: []const []const u8) *std.Build.Step.Run {
-    const bat = builtin.os.tag == .windows and std.mem.endsWith(u8, hipcc, ".bat");
-    const run = if (bat)
-        b.addSystemCommand(&.{ "cmd", "/c", "call" })
-    else
-        b.addSystemCommand(&.{hipcc});
-    if (bat) run.addArg(hipcc);
-    run.addArgs(args);
-    return run;
-}
-/// The HIP compiler: `-Dhipcc`, then PATH, then `HIP_PATH`/`ROCM_PATH`'s bin (`hipcc.exe` first on Windows).
-fn resolveHipcc(b: *std.Build, given: ?[]const u8) []const u8 {
-    if (given) |path| return b.findProgram(.{ .names = &.{path} }) orelse path;
-    const names: []const []const u8 = if (builtin.os.tag == .windows)
-        &.{ "hipcc.exe", "hipcc.bat", "hipcc" }
-    else
-        &.{"hipcc"};
-    if (b.findProgram(.{ .names = names })) |found| return found;
-    for ([_][]const u8{ "HIP_PATH", "ROCM_PATH" }) |root| {
-        const root_path = b.graph.environ_map.get(root) orelse continue;
-        for ([_][]const u8{ "hipcc.exe", "hipcc.bat" }) |name| {
-            const candidate = b.pathResolve(&.{ root_path, "bin", name });
-            if (std.Io.Dir.accessAbsolute(b.graph.io, candidate, .{})) |_| return candidate else |_| {}
-        }
-    }
-    return names[0];
-}
+const toolchain = @import("hip_toolchain.zig");
+const hipccRun = toolchain.hipccRun;
+const resolveHipcc = toolchain.resolveHipcc;
+const deviceLib = toolchain.deviceLib;
+
 /// HIP's options as given, declared whether or not -Dhip=true builds anything with them.
 pub const Options = struct { hipcc: ?[]const u8, hip_include: ?[]const u8, hip_arch: ?[]const u8, device_lib: ?[]const u8, relax_branches: bool };
 pub fn options(b: *std.Build) Options {
@@ -128,7 +107,7 @@ pub fn steps(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.buil
     const affine_test = b.addTest(.{ .root_module = affine_module });
     b.step("hip-affine-build", "Compile affine golden GPU test without executing").dependOn(&affine_test.step);
     b.step("hip-affine-test", "Run exact affine golden GPU regression").dependOn(&b.addRunArtifact(affine_test).step);
-    const device_lib = o.device_lib;
+    const device_lib = o.device_lib orelse deviceLib(b, hipcc_resolved);
     @import("dots_mocr.zig").columnObjects(b, .{ .name = hipcc, .resolved = hipcc_resolved, .device_lib = device_lib, .relax_branches = o.relax_branches });
     const objects = kernelObjects(b, hipcc, hipcc_resolved, device_lib, o.relax_branches, hip_arch);
     const kernel_module = b.createModule(.{ .root_source_file = b.path("zig/src/hip/kernel_tests.zig"), .target = target, .link_libc = true });
@@ -157,6 +136,7 @@ pub fn steps(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.buil
     const dense_tune_run = b.addRunArtifact(b.addTest(.{ .root_module = dense_tune_module }));
     dense_tune_run.has_side_effects = true; // timings: run every time, never from the cache
     b.step("hip-dense-tune", "Time the dot2 and WMMA BF16 dense tiles at Qwen3-8B's shapes (-Dhip-arch)").dependOn(&dense_tune_run.step);
+    inline for (.{ @import("gdn_wy.zig").benchSteps, @import("exl3_hip.zig").bench }) |bench| bench(b, target, hip_include, objects, coreModule(b, target));
     const stub_kernels = b.createModule(.{ .root_source_file = b.addWriteFiles().add("kernels.zig", stub) });
     const host = engineModules(b, b.graph.host, .Debug, stub_kernels, null);
     b.step("test-environment-hip-host", "Named HIP budget refusals without GPU work").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = host.hip, .filters = &.{ "HIP environment:", "a carve-out needs the card" } })).step);
@@ -303,7 +283,7 @@ pub fn steps(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.buil
         b.step(b.fmt("tf-{s}-hip-exact", .{family_name}), "Build native HIP image consistency checks").dependOn(&b.addInstallArtifact(exact_gpu, .{}).step);
     }
     const native = server(b, target, gpu, build_options);
-    b.step("native-hip", "tensorfold-native with the HIP engines into zig-out/native-hip/bin (-Dhip-arch)").dependOn(&b.addInstallArtifact(native, .{ .dest_dir = .{ .override = .{ .custom = "native-hip/bin" } } }).step);
+    b.step("native-hip", "tensorfold-native with the HIP engines into zig-out/native-hip/bin or PATH (-Dhip-arch)").dependOn(&b.addInstallArtifact(native, .{ .dest_dir = .{ .override = .{ .custom = "native-hip/bin" } } }).step);
     @import("hip_contract.zig").steps(b, .{
         .target = target,
         .optimize = optimize,
@@ -400,6 +380,9 @@ pub fn engineModules(b: *std.Build, target: std.Build.ResolvedTarget, optimize: 
             .{ .name = "core", .module = core },
             .{ .name = "engine_api", .module = api },
             .{ .name = "hip_serve", .module = serve },
+            .{ .name = "qwen_hip_vision", .module = qwen_vision },
+            // the DFlash2 drafter (qwen3_5's HIP drafter over a flashnext target)
+            .{ .name = "qwen3_5", .module = family },
         },
     });
     const nemotron = b.createModule(.{
@@ -493,36 +476,7 @@ pub fn server(b: *std.Build, target: std.Build.ResolvedTarget, e: Engine, build_
     _ = @import("server.zig").addTo(b, exe.root_module, target, .ReleaseSafe);
     return exe;
 }
-/// A group's source and whether it compiles with IEEE arithmetic (`strict`: -O2 -fno-fast-math, IEEE denormals).
-const Source = struct { path: []const u8, strict: bool = false };
-/// The model-free kernels' source groups, in zig/src/hip/kernels.zig's Group order.
-const groups = [_]Source{
-    .{ .path = "ops/ops.hip" },
-    .{ .path = "ops/act.hip" },
-    .{ .path = "attention/attention.hip" },
-    .{ .path = "recurrence/gated_delta.hip" },
-    .{ .path = "attention/prefill.hip" },
-    .{ .path = "decode/decode.hip" },
-    .{ .path = "decode/plan.hip" },
-    .{ .path = "tiles/dot2_tiles.hip" },
-    .{ .path = "tiles/dot2.hip" },
-    .{ .path = "flashnext/flashnext.hip" },
-    .{ .path = "recurrence/mamba.hip" },
-    .{ .path = "glm_ocr/pointwise.hip" },
-    .{ .path = "joint_schema/joint_schema.hip" },
-    .{ .path = "lighton_ocr.hip", .strict = true },
-    .{ .path = "qwen_vision.hip", .strict = true },
-    .{ .path = "draft/draft.hip" },
-    .{ .path = "exl3/exl3.hip" },
-    .{ .path = "decode/plan_rows.hip" },
-    .{ .path = "inkling2/attention.hip", .strict = true },
-    .{ .path = "deepseek_v41/topk512.hip" },
-    .{ .path = "inkling2/loop.hip", .strict = true },
-    .{ .path = "inkling2/experts.hip", .strict = true },
-    .{ .path = "inkling2/dense.hip", .strict = true },
-    .{ .path = "inkling2/logits.hip", .strict = true },
-    .{ .path = "inkling2/conv.hip", .strict = true },
-};
+const groups = @import("hip_groups.zig").groups;
 /// What the group sources include, so an edit to one rebuilds them: every .hpp under the kernels root.
 const headers = @import("hip_headers.zig");
 /// The flags of the kernels' first build: no contraction, wave32 on RDNA, C++20.
@@ -530,7 +484,8 @@ const flags = [_][]const u8{ "-D__HIP_PLATFORM_AMD__=1", "-DUSE_ROCM=1", "-DHIPB
 const stub = std.fmt.comptimePrint("pub const arch = \"\";\npub const images: [{d}][]align(8) const u8 = @splat(&.{{}});\n", .{groups.len});
 /// One code object a group for `arch`, built with the caps table's instruction switches, as the `hip_kernels` module.
 pub fn kernelObjects(b: *std.Build, hipcc: []const u8, hipcc_resolved: []const u8, device_lib: ?[]const u8, relax_branches: bool, arch: []const u8) *std.Build.Module {
-    const files = objectFiles(b, .{ .name = hipcc, .resolved = hipcc_resolved, .device_lib = device_lib, .relax_branches = relax_branches }, arch);
+    const bitcode = device_lib orelse deviceLib(b, hipcc_resolved);
+    const files = objectFiles(b, .{ .name = hipcc, .resolved = hipcc_resolved, .device_lib = bitcode, .relax_branches = relax_branches }, arch);
     var decls: []const u8 = "";
     var refs: []const u8 = "";
     for (0..groups.len) |i| {

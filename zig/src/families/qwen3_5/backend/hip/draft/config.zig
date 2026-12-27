@@ -1,11 +1,10 @@
+// Modified by kirakkk for the Windows HIP and HorizonKV port. See NOTICE.
+
 //! DFlash2's config.json for the HIP engine, validated against the target and the HIP tap ring.
 const std = @import("std");
-const engine = @import("../engine/engine.zig");
 
-pub const Spec = @import("../model/view.zig").Spec;
-
-/// Rows behind a stream's newest chunk the target's tap ring keeps: the drafter's window fits in them.
-pub const tap_window = engine.tap_window;
+/// Rows behind a stream's newest chunk a target's tap ring keeps: the drafter's window fits in them.
+pub const tap_window = 2048;
 /// The selector's candidates a row keeps at most: its top-k must fit.
 pub const max_top = 20;
 /// Most drafter layers and taps the engine runs.
@@ -17,7 +16,8 @@ pub const Target = struct {
     layers: usize,
     vocab: usize,
 
-    pub fn of(s: Spec) Target {
+    /// A target's spec (its `hidden`, `n_layers` and `vocab`).
+    pub fn of(s: anytype) Target {
         return .{ .hidden = s.hidden, .layers = s.n_layers, .vocab = s.vocab };
     }
 };
@@ -40,6 +40,8 @@ pub const Config = struct {
     theta: f32,
     taps: [max_layers]u32,
     n_taps: usize,
+    /// is_causal: a block row attends to the block's rows up to itself, not the whole block.
+    causal: bool = false,
 
     pub fn qWidth(c: Config) usize {
         return c.heads * c.head_dim;
@@ -111,6 +113,10 @@ pub const Config = struct {
             if (std.mem.indexOfScalar(u32, c.taps[0..i], c.taps[i]) != null) return error.BadDraftConfig;
         }
         c.n_taps = taps.array.items.len;
+        if (o.get("is_causal")) |v| c.causal = switch (v) {
+            .bool => |b| b,
+            else => return error.BadDraftConfig,
+        };
         // what the kernels fix: the head width, two-tap convolutions, a block of 8, the selector's top-k within a row
         const kernel = try int(d.object, "conv_kernel_size");
         if (c.head_dim != 128 or kernel != 2 or c.block != 8 or c.topk > max_top or c.mask >= c.vocab)

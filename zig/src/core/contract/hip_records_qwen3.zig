@@ -1,3 +1,5 @@
+// Modified by kirakkk for the Windows HIP and HorizonKV port. See NOTICE.
+
 //! Gate 5 for qwen3's tf_heads_rows and BF16 dense GEMMs: dot2 serves all but gfx1030, the WMMA tile gfx1201 only.
 const std = @import("std");
 const limits = @import("limits.zig");
@@ -13,7 +15,7 @@ pub const records = [7]Record{
             .{ .vgprs = 17, .sgprs = 28, .lds = 0, .private = 0, .bound = 1024, .wave = 32 },
             .{ .vgprs = 17, .sgprs = 28, .lds = 0, .private = 0, .bound = 1024, .wave = 32 },
             .{ .vgprs = 17, .sgprs = 28, .lds = 0, .private = 0, .bound = 1024, .wave = 32 },
-            .{ .vgprs = 17, .sgprs = 30, .lds = 0, .private = 0, .bound = 1024, .wave = 32 },
+            .{ .vgprs = 17, .sgprs = 32, .lds = 0, .private = 0, .bound = 1024, .wave = 32 },
         },
     },
     .{

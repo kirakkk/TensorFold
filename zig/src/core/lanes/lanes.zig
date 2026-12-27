@@ -1,3 +1,5 @@
+// Modified by kirakkk for the Windows HIP and HorizonKV port. See NOTICE.
+
 //! The lane engine's host core (Python lane_engine.py); backends run forwards and draws behind `backend.Backend`.
 const std = @import("std");
 
@@ -128,6 +130,7 @@ test {
     _ = @import("copy_price_test.zig");
     _ = @import("copy_edges_test.zig");
     _ = @import("copy_scope_test.zig");
+    _ = @import("hybrid_copy_test.zig");
     _ = @import("sampling_row.zig");
     _ = @import("sampling_row_test.zig");
     _ = @import("penalty_rows.zig");

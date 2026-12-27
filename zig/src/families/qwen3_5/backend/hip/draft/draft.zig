@@ -1,16 +1,16 @@
+// Modified by kirakkk for the Windows HIP and HorizonKV port. See NOTICE.
+
 //! The DFlash2 drafter on HIP behind core/lanes/drafter.zig: a key ring a stream, a block's chain of drafts a hold.
 const std = @import("std");
 const hip = @import("hip");
 const lanes = @import("lanes");
-const engine = @import("../engine/engine.zig");
 pub const config = @import("config.zig");
 pub const weights = @import("weights.zig");
 pub const context = @import("context.zig");
 pub const select = @import("select.zig");
 pub const frame = @import("frame.zig");
-const draft_prior = @import("../../../draft_prior.zig");
+pub const absorb = @import("absorb.zig");
 
-const E = engine.Engine;
 const dr = lanes.drafter;
 const Stream = lanes.Stream;
 const Ctx = context.Ctx;
@@ -18,7 +18,37 @@ const Ctx = context.Ctx;
 /// Rows an absorb runs a launch chunk: the most a gather takes by value.
 pub const absorb_rows = hip.draft_ops.most_rows;
 /// Streams one frame runs at most.
-pub const max_streams = 16;
+pub const max_streams = 32;
+
+/// The target a drafter runs beside: its device, stream and launches, the embedding and head it shares, its taps.
+pub const Target = struct {
+    ctx: *anyopaque,
+    ops_fn: *const fn (ctx: *anyopaque, arena: *hip.Arena) hip.ops.Ops,
+    driver: *const hip.Runtime,
+    stream: hip.Stream,
+    embed: hip.ops.Projection,
+    head: hip.ops.Projection,
+    /// The target's screened round head over draft rows, null where it has none (the full head then).
+    screened_head: ?frame.ScreenedHead = null,
+    act: hip.ops.Kind,
+    shape: config.Target,
+    /// The layers the target taps, in its rings' slot order, and its rings' rows (read at each absorb).
+    taps: []const u32,
+    tap_rows: *const usize,
+    /// Optional shared prompt tap ring and its row count (0: every absorb uses `tap_rows`).
+    prompt_ring: u64 = 0,
+    prompt_tap_rows: usize = 0,
+    /// Split over tensor-parallel ranks: the drafter refuses it.
+    split: bool = false,
+    /// Acceptance by depth before a stream has its own.
+    prior: []const f64,
+    /// Whether the checkpoint's is_causal holds (else every block row sees its whole block).
+    causal: bool = false,
+
+    pub fn ops(t: *const Target, arena: *hip.Arena) hip.ops.Ops {
+        return t.ops_fn(t.ctx, arena);
+    }
+};
 
 /// A stream's context and the ring it owns.
 const Owned = struct { buf: hip.DeviceBuffer, ctx: Ctx };
@@ -29,7 +59,7 @@ pub const Times = struct { absorbs: usize = 0, absorb_ns: u64 = 0, holds: usize 
 pub const Draft = struct {
     gpa: std.mem.Allocator,
     io: std.Io,
-    e: *E,
+    e: Target,
     c: config.Config,
     w: weights.Weights,
     /// Streams a frame runs together.
@@ -49,18 +79,23 @@ pub const Draft = struct {
     pool: std.ArrayList(*Owned) = .empty,
     /// One more draft's cost: the quickest block hold past the quickest one-draft hold, over the drafts between.
     step_ms: f64 = 1.0,
+    /// The quickest one-draft and whole-block holds timed at load.
+    hold_ms: [2]f64 = .{ 0, 0 },
+    /// Timed batched hold costs across representative stream counts and depths, for shared depth pricing.
+    hold_costs: [20]lanes.depth.HoldCost = undefined,
+    n_hold_costs: usize = 0,
     costs: [16]lanes.config.Cost = undefined,
     n_costs: usize = 0,
     times: Times = .{},
 
     /// The drafter of `dir` on the target `e`, whose taps must already be the drafter's; frames of `streams` at most.
-    pub fn init(gpa: std.mem.Allocator, io: std.Io, e: *E, dir: []const u8, streams: usize) !*Draft {
-        const m = e.model();
+    pub fn init(gpa: std.mem.Allocator, io: std.Io, e: Target, dir: []const u8, streams: usize) !*Draft {
         if (streams == 0 or streams > max_streams) return error.BadDraftFrame;
-        if (m.tp != null or m.act.size() != 2) return error.UnsupportedTarget;
-        const c = try config.Config.read(gpa, io, dir, config.Target.of(m.spec));
-        if (!std.mem.eql(u32, c.tapLayers(), m.taps.layers[0..m.taps.n])) return error.TapsMismatch;
-        if (m.head.n != c.vocab or c.block - 1 > context.most_held) return error.UnsupportedDraftConfig;
+        if (e.split or e.act.size() != 2) return error.UnsupportedTarget;
+        var c = try config.Config.read(gpa, io, dir, e.shape);
+        c.causal = c.causal and e.causal;
+        if (!std.mem.eql(u32, c.tapLayers(), e.taps)) return error.TapsMismatch;
+        if (e.head.n != c.vocab or c.block - 1 > context.most_held) return error.UnsupportedDraftConfig;
         const d = try gpa.create(Draft);
         errdefer gpa.destroy(d);
         d.* = .{
@@ -78,21 +113,21 @@ pub const Draft = struct {
             .logits = &.{},
             .projected = &.{},
         };
-        d.w = try weights.load(gpa, io, &e.driver, dir, weights.Shape.of(c));
+        d.w = try weights.load(gpa, io, e.driver, dir, weights.Shape.of(c));
         errdefer d.w.deinit();
         const drafts = streams * (c.block - 1);
         d.logits = try gpa.alloc(f32, drafts * c.topk);
         errdefer gpa.free(d.logits);
         d.projected = try gpa.alloc(f32, drafts * c.rank);
         errdefer gpa.free(d.projected);
-        d.scalars = try hip.HostBuffer.alloc(&e.driver, d.layout.total);
+        d.scalars = try hip.HostBuffer.alloc(e.driver, d.layout.total);
         errdefer d.scalars.free();
-        d.scalars_dev = try hip.DeviceBuffer.alloc(&e.driver, d.layout.total);
+        d.scalars_dev = try hip.DeviceBuffer.alloc(e.driver, d.layout.total);
         errdefer d.scalars_dev.free();
-        d.blank = try hip.DeviceBuffer.alloc(&e.driver, c.n_taps * c.hidden * 2);
+        d.blank = try hip.DeviceBuffer.alloc(e.driver, c.n_taps * c.hidden * 2);
         errdefer d.blank.free();
         try d.blank.fill8(0);
-        d.arena = try hip.Arena.init(&e.driver, try d.scratchBytes());
+        d.arena = try hip.Arena.init(e.driver, try d.scratchBytes());
         errdefer d.arena.deinit();
         // every draft row's top-k, uploaded once
         const ks = std.mem.bytesAsSlice(i32, d.scalars.bytes[d.layout.ks..][0 .. 4 * drafts]);
@@ -108,10 +143,80 @@ pub const Draft = struct {
             q.* = @min(q.*, ms(io, t0));
         };
         d.step_ms = stepMs(quickest[0], quickest[1], c.block);
+        d.hold_ms = quickest;
         owned.ctx.clear();
         try d.pool.append(gpa, owned);
+        errdefer {
+            for (d.pool.items) |o| if (o != owned) d.drop(o);
+            d.pool.deinit(gpa);
+        }
+        try d.timeHolds();
         d.times = .{};
         return d;
+    }
+
+    /// Times batched absorb + hold passes across stream counts (up to 16) and depths (1, 2, 3, full) for pricing.
+    fn timeHolds(d: *Draft) !void {
+        const full = d.c.block - 1;
+        var depths: [4]usize = undefined;
+        var nd: usize = 0;
+        for ([_]usize{ 1, 2, 3, full }) |dep| {
+            if (dep == 0 or dep > full) continue;
+            if (std.mem.indexOfScalar(usize, depths[0..nd], dep) != null) continue;
+            depths[nd] = dep;
+            nd += 1;
+        }
+        const max_t: usize = @min(d.frame_streams, 16);
+        try d.reserve(max_t);
+        var counts: [5]usize = undefined;
+        var nc: usize = 0;
+        for ([_]usize{ 1, 2, 4, 8, 16 }) |s| if (s <= max_t) {
+            counts[nc] = s;
+            nc += 1;
+        };
+        var items: [16]dr.Hold = undefined;
+        var ctxs: [16]*Ctx = undefined;
+        const max_absorb: usize = @min(absorb_rows, d.c.window);
+        const pos_bytes = d.scalars.bytes[d.layout.absorb..][0 .. 4 * max_absorb];
+        const pos = std.mem.bytesAsSlice(i32, pos_bytes);
+        try context.absorbPositions(0, @alignCast(pos));
+        try hip.raw.upload(d.scalars_dev, d.layout.absorb, pos_bytes, d.e.stream.handle);
+        try d.e.stream.synchronize();
+        for (counts[0..nc]) |s| {
+            for (0..s) |i| {
+                const ctx = &d.pool.items[i].ctx;
+                ctx.clear();
+                try d.absorbRows(ctx, d.blank.base(), 1, 0, 1, null);
+                ctxs[i] = ctx;
+            }
+            for (depths[0..nd]) |dep| {
+                for (0..s) |i| items[i] = .{ .stream = undefined, .pending = 0, .position = 2, .depth = @intCast(dep) };
+                var best: f64 = std.math.inf(f64);
+                for (0..4) |_| {
+                    const t0 = std.Io.Clock.awake.now(d.io);
+                    try absorb.timePass(d, ctxs[0..s], @min(dep, 2));
+                    try d.frameOf(items[0..s], ctxs[0..s]);
+                    best = @min(best, ms(d.io, t0));
+                }
+                d.addHoldCost(s, dep, best);
+            }
+            for (0..s) |i| d.pool.items[i].ctx.clear();
+        }
+    }
+
+    fn addHoldCost(d: *Draft, streams: usize, depth: usize, cost_ms: f64) void {
+        if (d.n_hold_costs < d.hold_costs.len and std.math.isFinite(cost_ms)) {
+            d.hold_costs[d.n_hold_costs] = .{ .streams = @intCast(streams), .depth = @intCast(depth), .ms = cost_ms };
+            d.n_hold_costs += 1;
+        }
+    }
+
+    pub fn tapRowsFor(d: *const Draft, buffer: u64) usize {
+        if (d.e.prompt_ring != 0 and d.e.prompt_tap_rows > 0) {
+            const span = d.e.prompt_tap_rows * d.c.n_taps * d.c.hidden * 2;
+            if (buffer >= d.e.prompt_ring and buffer < d.e.prompt_ring + span) return d.e.prompt_tap_rows;
+        }
+        return d.e.tap_rows.*;
     }
 
     pub fn deinit(d: *Draft) void {
@@ -131,8 +236,8 @@ pub const Draft = struct {
         d.gpa.destroy(d);
     }
 
-    fn net(d: *const Draft) frame.Net {
-        return .{ .c = d.c, .w = &d.w, .m = d.e.model(), .act = d.e.model().act };
+    pub fn net(d: *const Draft) frame.Net {
+        return .{ .c = d.c, .w = &d.w, .embed = d.e.embed, .head = d.e.head, .screened = d.e.screened_head, .ctx = d.e.ctx, .act = d.e.act, .causal = d.c.causal };
     }
 
     /// The arena an absorb chunk or a full frame takes at most, counted on the counting stream.
@@ -166,7 +271,7 @@ pub const Draft = struct {
     fn create(d: *Draft) !*Owned {
         const o = try d.gpa.create(Owned);
         errdefer d.gpa.destroy(o);
-        o.buf = try hip.DeviceBuffer.alloc(&d.e.driver, d.c.ringBytes());
+        o.buf = try hip.DeviceBuffer.alloc(d.e.driver, d.c.ringBytes());
         errdefer o.buf.free();
         try o.buf.fill8(0);
         o.ctx = .{ .ring = o.buf.base() };
@@ -270,6 +375,10 @@ pub const Draft = struct {
         try hip.raw.upload(d.scalars_dev, l.ids, st[l.ids..][0 .. 4 * B], s);
         try hip.raw.upload(d.scalars_dev, l.pos, st[l.pos..][0 .. 4 * B], s);
         try hip.raw.upload(d.scalars_dev, l.segs, st[l.segs..][0 .. @sizeOf(context.Segment) * items.len], s);
+        if (c.causal) {
+            frame.causalMask(block, @alignCast(std.mem.bytesAsSlice(u32, st[l.mask..][0 .. 4 * B])));
+            try hip.raw.upload(d.scalars_dev, l.mask, st[l.mask..][0 .. 4 * B], s);
+        }
         d.arena.reset();
         const out = try frame.forward(d.e.ops(&d.arena), d.net(), l, d.scalars_dev.base(), items.len, block);
         const rows = items.len * (block - 1);
@@ -279,7 +388,7 @@ pub const Draft = struct {
         try d.e.stream.synchronize();
         d.queued = false;
         const top_ids = std.mem.bytesAsSlice(u32, st[l.top_ids..][0 .. 4 * rows * c.topk]);
-        const act = d.e.model().act;
+        const act = d.e.act;
         widen(act, std.mem.bytesAsSlice(u16, st[l.top_vals..][0 .. 2 * rows * c.topk]), d.logits[0 .. rows * c.topk]);
         widen(act, std.mem.bytesAsSlice(u16, st[l.hp..][0 .. 2 * rows * c.rank]), d.projected[0 .. rows * c.rank]);
         const per = block - 1;
@@ -337,12 +446,14 @@ pub const Draft = struct {
         return .{
             .depth = @intCast(d.c.block - 1),
             .step_ms = d.step_ms,
-            .prior = &draft_prior.prior,
+            .prior = d.e.prior,
+            .plain_guard = true,
             .batched = d.frame_streams > 1,
-            .draft_kv = .{ .bytes = d.c.ringBytes(), .dtype = if (d.e.model().act == .bf16) .bf16 else .f16 },
+            .draft_kv = .{ .bytes = d.c.ringBytes(), .dtype = if (d.e.act == .bf16) .bf16 else .f16 },
             .stream_bytes = d.streamBytes(),
             .window_costs = costs,
             .lane_costs = costs,
+            .hold_costs = d.hold_costs[0..d.n_hold_costs],
         };
     }
 
@@ -359,14 +470,7 @@ pub const Draft = struct {
         const d = cast(p);
         const t0 = std.Io.Clock.awake.now(d.io);
         defer d.timed(&d.times.absorbs, &d.times.absorb_ns, t0);
-        const m = d.e.model();
-        const dtype: lanes.backend.Features.Dtype = if (m.act == .bf16) .bf16 else .f16;
-        for (items) |it| {
-            const o = d.streams.get(it.stream) orelse return error.UnknownStream;
-            const start = try absorbStart(it, d.c.n_taps * d.c.hidden * 2, dtype);
-            const n = if (it.rows) |rs| rs.len else it.features.rows;
-            try d.absorbRows(&o.ctx, it.features.buffer, m.taps.rows, start, n, it.rows);
-        }
+        try absorb.run(d, items);
     }
 
     fn holdFn(p: *anyopaque, items: []const dr.Hold) anyerror!void {

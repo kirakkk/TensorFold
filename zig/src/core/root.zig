@@ -1,3 +1,5 @@
+// Modified by kirakkk for the Windows HIP and HorizonKV port. See NOTICE.
+
 //! Backend-neutral engine parts: checkpoint files, the CUDA draft-depth rule, the copy index, the tokenizer.
 
 pub const startup_receipt = @import("profile").startup_receipt;
@@ -22,6 +24,7 @@ pub const dfloat11_fixtures = @import("dfloat11_fixtures.zig");
 pub const exl3_load = @import("exl3_load.zig");
 pub const direct_io = @import("direct_io.zig");
 pub const direct_gather = @import("direct_gather.zig");
+pub const block_cache = @import("block_cache.zig");
 pub const Checkpoint = checkpoint.Checkpoint;
 pub const checkpoint_host = checkpoint; // the name the engine module (tensorfold.zig) also gives it
 pub const draft_depth = @import("draft_depth.zig");
@@ -145,6 +148,7 @@ test {
     _ = @import("checkpoint_coded_test.zig");
     _ = checkpoint_identity;
     _ = direct_io;
+    _ = block_cache;
     _ = direct_gather;
     _ = frame_rounds;
     _ = draft_depth;

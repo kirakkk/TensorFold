@@ -1,3 +1,5 @@
+<!-- Modified by kirakkk for the Windows HIP and HorizonKV port. See NOTICE. -->
+
 # Environment variable names
 
 Every environment variable the engine's Zig source reads, where it is read, and what setting it can do.
@@ -202,6 +204,7 @@ reports the setting's own value, does not count as logging.
 | `SPARK_LOAD_LIMIT_GB` | release, tool, test | other |
 | `STEP5_LOAD_LIMIT_GB` | release, tool, test | other |
 | `TEMP` | release, tool, test | writes |
+| `TENSORFOLD_ADMIT_WINDOW_MS` | release, tool, test | other |
 | `TENSORFOLD_AOTRITON` | release, tool, test | loads |
 | `TENSORFOLD_API_KEY` | release, tool, test | other |
 | `TENSORFOLD_BENCHMARK_TOKEN` | release, tool, test | other |
@@ -555,6 +558,7 @@ reports the setting's own value, does not count as logging.
 | `TF_FLASHNEXT_LOAD_THREADS` | release, tool, test | other |
 | `TF_FLASHNEXT_LOGITS` | release, tool, test | writes-content |
 | `TF_FLASHNEXT_OWNED` | release, tool, test | other |
+| `TF_FLASHNEXT_PLE_CACHE_MIB` | release, tool, test | other |
 | `TF_FLASHNEXT_PLE_IO` | release, tool, test | other |
 | `TF_FLASHNEXT_PREFILL_MTP_LEAN` | release, tool, test | other |
 | `TF_FLASHNEXT_PROFILE` | release, tool, test | logs |

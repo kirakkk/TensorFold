@@ -1,3 +1,5 @@
+// Modified by kirakkk for the Windows HIP and HorizonKV port. See NOTICE.
+
 //! A stream's way into the rounds: its prompt pass whole or a chunk a round, then its first token and drafts.
 const std = @import("std");
 const Engine = @import("engine.zig").Engine;
@@ -19,11 +21,11 @@ pub fn add(e: *Engine, s: *Stream) !void {
 }
 
 pub fn addCommitted(e: *Engine, s: *Stream, hook: ?be.Committed) !void {
-    return addNoted(e, s, hook, null);
+    return addNoted(e, s, hook, null, 1);
 }
 
 /// `addCommitted`, with `done` set once the prompt pass completes, before the first token can fail.
-fn addNoted(e: *Engine, s: *Stream, hook: ?be.Committed, done: ?*bool) !void {
+fn addNoted(e: *Engine, s: *Stream, hook: ?be.Committed, done: ?*bool, joining: usize) !void {
     _ = e.arena.reset(.retain_capacity);
     try trail.event(e, &.{ f("ev", str("add")), f("stream", str(s.id)) });
     e.backend.prefill(s) catch |err| {
@@ -31,7 +33,7 @@ fn addNoted(e: *Engine, s: *Stream, hook: ?be.Committed, done: ?*bool) !void {
         return err;
     };
     if (done) |d| d.* = true;
-    try openedCommitted(e, s, .rule, hook);
+    try openedCommitted(e, s, .rule, hook, joining);
 }
 
 /// How a stream's first drafts are sized: the depth rule, or the head's whole reach under node probabilities.
@@ -54,7 +56,7 @@ pub fn addStreams(e: *Engine, ss: []const *Stream, errs: []?anyerror, done: []bo
     };
     if (!together) return addEach(e, ss, errs, done);
     for (done) |*d| d.* = true;
-    for (ss, errs) |s, *x| opened(e, s) catch |err| { // a stream cancelled in the pass gets no first token
+    for (ss, errs, 0..) |s, *x, idx| openedCommitted(e, s, .rule, null, ss.len - idx) catch |err| { // a stream cancelled in the pass gets no first token
         x.* = err;
     };
 }
@@ -66,7 +68,7 @@ pub fn batchable(e: *const Engine, s: *const Stream) bool {
 }
 
 fn addEach(e: *Engine, ss: []const *Stream, errs: []?anyerror, done: []bool) void {
-    for (ss, errs, done) |s, *x, *d| addNoted(e, s, null, d) catch |err| {
+    for (ss, errs, done, 0..) |s, *x, *d, idx| addNoted(e, s, null, d, ss.len - idx) catch |err| {
         x.* = err;
     };
 }
@@ -78,10 +80,10 @@ pub fn opened(e: *Engine, s: *Stream) !void {
 
 /// `opened` with its first drafts sized by `reach` (a family planner's prompts in pieces: `.head`).
 pub fn openedWith(e: *Engine, s: *Stream, reach: Reach) !void {
-    return openedCommitted(e, s, reach, null);
+    return openedCommitted(e, s, reach, null, 1);
 }
 
-fn openedCommitted(e: *Engine, s: *Stream, reach: Reach, hook: ?be.Committed) !void {
+fn openedCommitted(e: *Engine, s: *Stream, reach: Reach, hook: ?be.Committed, joining: usize) !void {
     if (s.promptOnly()) {
         if (s.isCancelled()) {
             e.backend.release(s);
@@ -91,7 +93,7 @@ fn openedCommitted(e: *Engine, s: *Stream, reach: Reach, hook: ?be.Committed) !v
         s.pending = null;
         return;
     }
-    if (e.backend.first_before_draft and e.cfg.family_mtp and s.drafts) return @import("open_first.zig").opened(e, s, reach, hook);
+    if (e.backend.first_before_draft and e.cfg.family_mtp and s.drafts) return @import("open_first.zig").openedFor(e, s, reach, hook, joining);
     if (s.isCancelled()) { // cancelled in its last chunk: no first token
         e.backend.release(s);
         return error.Cancelled;
@@ -107,7 +109,7 @@ fn openedCommitted(e: *Engine, s: *Stream, reach: Reach, hook: ?be.Committed) !v
     var asked: ?u32 = null;
     if (e.cfg.family_mtp and s.drafts) {
         // the head reads the prompt's last row and the first token, and drafts the one after it
-        const wanted = try firstDepth(e, s, reach);
+        const wanted = try firstDepthFor(e, s, reach, e.activeCount() + joining);
         const requests = try @import("root_copy.zig").prepare(e, &.{.{ .stream = s, .follow = &.{}, .first = feed, .rows = null, .start = s.prompt_len, .position = position + 1, .depth = wanted }});
         var d = requests[0].depth;
         asked = d;
@@ -144,9 +146,19 @@ fn openedCommitted(e: *Engine, s: *Stream, reach: Reach, hook: ?be.Committed) !v
 
 /// The first drafts' depth for `reach`.
 pub fn firstDepth(e: *Engine, s: *Stream, reach: Reach) !u32 {
+    return firstDepthFor(e, s, reach, e.activeCount() + 1);
+}
+
+/// First draft depth priced at `total_live` concurrent streams so high-C arrivals start plain when plain wins.
+pub fn firstDepthFor(e: *Engine, s: *Stream, reach: Reach, total_live: usize) !u32 {
+    if (total_live > 1 and (e.rule.k.hold_costs.len > 0 or e.cfg.measured_shared) and !e.cfg.shared_costs.empty() and e.cfg.plain_guard and !e.cfg.node_probabilities) {
+        return @import("shared_drafts.zig").initialSharedDepth(e, s, total_live);
+    }
+    const cap = if (e.backend.vtable.draft_capacity) |cf| cf(e.backend.ptr, s) else e.cfg.most_drafts;
     var who = win.who(s);
     const d = if (reach == .head and e.cfg.node_probabilities) try e.rule.headDepth(&who, null, win.probe(e)) else try e.rule.depth(who);
-    return @intCast(if (e.cfg.shared_mtp_cap > 0 and e.live.items.len > 0) @min(d, e.cfg.shared_mtp_cap) else d); // joins a shared round
+    const capped = @min(@as(u32, @intCast(@max(0, d))), cap);
+    return if (e.cfg.shared_mtp_cap > 0 and e.live.items.len > 0) @min(capped, e.cfg.shared_mtp_cap) else capped;
 }
 
 /// Whether the backend can run a prompt pass a chunk at a time between rounds (`fillStream`).
@@ -169,6 +181,6 @@ pub fn fillStreamCommitted(e: *Engine, s: *Stream, first: bool, hook: ?be.Commit
         return err;
     };
     if (!done) return false;
-    try openedCommitted(e, s, .rule, hook);
+    try openedCommitted(e, s, .rule, hook, 1);
     return true;
 }

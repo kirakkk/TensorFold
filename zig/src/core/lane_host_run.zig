@@ -1,3 +1,5 @@
+// Modified by kirakkk for the Windows HIP and HorizonKV port. See NOTICE.
+
 //! The lane host's engine thread: one loop of admission, prompt fills, rounds and delivery until the host closes.
 const std = @import("std");
 const LaneHost = @import("lane_host.zig").LaneHost;
@@ -72,8 +74,9 @@ fn loop(comptime memory: bool, h: *LaneHost) void {
                 continue;
             }
             if (@import("lane_activity.zig").idleRows(h, &activity)) continue;
-            if (h.cancels.items.len == 0 and (!memory or h.mem_ops.asks.items.len == 0) and (h.queued.items.len == 0 or h.admitted.items.len >= h.info_.lanes or admit.holds(h)))
-                h.wake.waitTimeout(h.io, &h.mutex, .{ .duration = .{ .raw = .fromMilliseconds(100), .clock = .awake } }) catch {};
+            const burst = admit.coalesceLeft(h); // a burst's window: woken by each arrival, or when it closes
+            if (burst > 0 or (h.cancels.items.len == 0 and (!memory or h.mem_ops.asks.items.len == 0) and (h.queued.items.len == 0 or h.admitted.items.len >= h.info_.lanes or admit.holds(h))))
+                h.wake.waitTimeout(h.io, &h.mutex, .{ .duration = .{ .raw = if (burst > 0) .fromNanoseconds(burst) else .fromMilliseconds(100), .clock = .awake } }) catch {};
             h.unlock();
             continue;
         }

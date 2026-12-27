@@ -1,3 +1,5 @@
+<!-- Modified by kirakkk for the Windows HIP and HorizonKV port. See NOTICE. -->
+
 # Third-party notices
 
 ## ByteHinge Qwen embedding codec
@@ -679,3 +681,38 @@ local folder outside the repository for the gated tests. Users obtain the checkp
 themselves: [FP8 release](https://huggingface.co/ai-sage/GigaChat4-37B-A4B),
 [BF16 release](https://huggingface.co/ai-sage/GigaChat4-37B-A4B-bf16). TensorFold's Apache-2.0 licence does not
 change those terms. The 37B tests read only user-supplied local config and header files.
+
+## Windows HIP and HorizonKV
+
+The Windows port adapts the [18 R9700 HIP engine patches by Jay Leaton](https://github.com/jayleaton/qwen4-35b-a3b-tensorfold/tree/09ad58c8ed8d79bdac98261b3f67f19c7f8245de/r9700/patches/hip)
+at `09ad58c8`. Those patches retain TensorFold's Apache-2.0 terms and their third-party notices.
+The [recipe repository's license](https://github.com/jayleaton/qwen4-35b-a3b-tensorfold/blob/09ad58c8ed8d79bdac98261b3f67f19c7f8245de/LICENSE)
+separately covers its own scripts, tools and documentation under MIT, copyright (c) 2026 Jay Leaton.
+Model and drafter weights are distributed separately under their respective terms.
+
+The retrieval algorithm and block format follow [Ash Hart's HorizonKV](https://github.com/ashhart/HKV/tree/2cef2c7a1019070f5b498ab75566572eb8b85f57)
+at `2cef2c7a`. Its [license](https://github.com/ashhart/HKV/blob/2cef2c7a1019070f5b498ab75566572eb8b85f57/LICENSE) follows.
+
+```text
+MIT License
+
+Copyright (c) 2026 Ash Hart
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```

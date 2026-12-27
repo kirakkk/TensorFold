@@ -1,3 +1,5 @@
+// Modified by kirakkk for the Windows HIP and HorizonKV port. See NOTICE.
+
 //! Which queued request a lane host admits next: the head, or one behind a head that waits for pool room.
 const std = @import("std");
 const LaneHost = @import("lane_host.zig").LaneHost;
@@ -103,6 +105,30 @@ fn promoted(h: *LaneHost, now: i96, ordinary: usize) usize {
 pub fn ageFromEnv() i96 {
     const ms = @import("sys").environment.read(u32, "TENSORFOLD_PRIORITY_AGE_MS", 0) catch return 0;
     return @as(i96, ms) * std.time.ns_per_ms;
+}
+
+/// TENSORFOLD_ADMIT_WINDOW_MS in nanoseconds; 0 admits each arrival at once.
+pub fn windowFromEnv() i96 {
+    const ms = @import("sys").environment.read(u32, "TENSORFOLD_ADMIT_WINDOW_MS", 0) catch return 0;
+    return @as(i96, ms) * std.time.ns_per_ms;
+}
+
+/// An idle batching engine's wait left for a burst from its oldest arrival (0: admit now); the caller holds the lock.
+pub fn coalesceLeft(h: *LaneHost) i96 {
+    if (h.admit_window_ns <= 0 or !h.core.batchesPrompts() or h.queued.items.len == 0) return 0;
+    if (h.core.activeCount() != 0 or h.filling.items.len != 0) return 0;
+    const lanes_now = @min(h.info_.lanes, h.memory_lanes orelse h.info_.lanes);
+    if (h.queued.items.len >= lanes_now -| h.admitted.items.len) return 0; // a full house goes now
+    const now = std.Io.Clock.awake.now(h.io).toNanoseconds();
+    return @max(0, h.queued.items[0].submitted + h.admit_window_ns - now);
+}
+
+/// Whether admission waits out the burst window now (takes the lock).
+pub fn coalesces(h: *LaneHost) bool {
+    if (h.admit_window_ns <= 0) return false;
+    h.lock();
+    defer h.unlock();
+    return coalesceLeft(h) > 0;
 }
 
 /// Whether to admit several at once: prompts batch (beside chunked fills up to many_rows), two wait, two lanes free.

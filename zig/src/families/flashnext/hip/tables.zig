@@ -1,3 +1,5 @@
+// Modified by kirakkk for the Windows HIP and HorizonKV port. See NOTICE.
+
 //! The n-gram tables in host memory (the checkpoint's mapped shards): a window's rows gathered for the device.
 const std = @import("std");
 const builtin = @import("builtin");
@@ -6,6 +8,7 @@ const config = @import("../config.zig");
 const tensors = @import("tensors.zig");
 const ngram = @import("ngram.zig");
 const host_pages = @import("../host_pages.zig");
+const ple_io = @import("ple_io.zig");
 /// The parked workers a gather spreads over: no backend in them, so the CUDA n-gram reader shares them.
 const pool = @import("../host_pool.zig");
 
@@ -31,14 +34,22 @@ pub const Rows = struct {
     dims: usize,
     bits: u8,
     group: usize,
+    /// BF16 rows as the source stores them (`bits` 16): no scales or biases.
+    raw: bool = false,
+    /// Symmetric int8 Q8_0 rows (`bits` 8, fp16 scales per `group`): scales present, no biases.
+    sym: bool = false,
 
-    /// Bytes of a row's packed words, and of its scales (as of its biases).
+    /// Bytes of a row's packed words, of its scales, and of its biases (0 for raw BF16 or symmetric Q8_0).
     pub fn wordBytes(r: *const Rows) usize {
         return r.dims * r.bits / 8;
     }
 
     pub fn tableBytes(r: *const Rows) usize {
-        return r.dims / r.group * 2;
+        return if (r.raw) 0 else r.dims / r.group * 2;
+    }
+
+    pub fn biasBytes(r: *const Rows) usize {
+        return if (r.raw or r.sym) 0 else r.tableBytes();
     }
 
     /// The shard sizes the reference splits rows into: `wide` rows for the first `extra` shards, then `narrow`.
@@ -90,10 +101,12 @@ pub const Rows = struct {
     /// Each id's packed words, scales and biases into the staging slices in id order; `w`'s parts warm first.
     pub fn gather(r: *const Rows, w: *Workers, ids: []const u32, words: []u8, scales: []u8, biases: []u8) !void {
         const wb = r.wordBytes();
-        const tb = r.tableBytes();
-        if (words.len < ids.len * wb or scales.len < ids.len * tb or biases.len < ids.len * tb)
+        const sb = r.tableBytes();
+        const bb = r.biasBytes();
+        if (words.len < ids.len * wb or scales.len < ids.len * sb or biases.len < ids.len * bb)
             return error.StagingTooSmall;
         const parts = @min(max_parts, @max(1, ids.len / rows_per_part));
+        const bulk = ids.len >= 512;
         const call: Parts = .{
             .r = r,
             .w = w,
@@ -102,9 +115,10 @@ pub const Rows = struct {
             .scales = scales,
             .biases = biases,
             .per = (ids.len + parts - 1) / parts,
+            .warm = !bulk,
         };
-        // a gather of pages asked for before is a copy alone: the caller takes every part, waking no worker
-        const p = if (w.cold(r, ids)) w.pool else null;
+        // Large prefill gathers always fan out across parked workers; small warm decode gathers stay on the caller.
+        const p = if (w.pool != null and (bulk or w.cold(r, ids))) w.pool else null;
         const run = p orelse {
             for (0..parts) |i| try call.part(i);
             return;
@@ -124,11 +138,12 @@ pub const Workers = struct {
             const at = r.locate(id) catch continue;
             const sh = r.shards[at.shard];
             const wb = r.wordBytes();
-            const tb = r.tableBytes();
+            const sb = r.tableBytes();
+            const bb = r.biasBytes();
             const region = at.shard * 3;
             if (w.warmer.cold(region, sh.words[at.row * wb ..][0..wb])) return true;
-            if (w.warmer.cold(region + 1, sh.scales[at.row * tb ..][0..tb])) return true;
-            if (w.warmer.cold(region + 2, sh.biases[at.row * tb ..][0..tb])) return true;
+            if (sb > 0 and w.warmer.cold(region + 1, sh.scales[at.row * sb ..][0..sb])) return true;
+            if (bb > 0 and w.warmer.cold(region + 2, sh.biases[at.row * bb ..][0..bb])) return true;
         }
         return false;
     }
@@ -143,6 +158,7 @@ const Parts = struct {
     scales: []u8,
     biases: []u8,
     per: usize,
+    warm: bool,
 
     fn task(ctx: *const anyopaque, i: usize) anyerror!void {
         const self: *const Parts = @ptrCast(@alignCast(ctx));
@@ -153,35 +169,41 @@ const Parts = struct {
         const first = @min(self.ids.len, i * self.per);
         const last = @min(self.ids.len, first + self.per);
         const wb = self.r.wordBytes();
-        const tb = self.r.tableBytes();
-        // every page of the part is asked for before its first byte is read: the reads wait together, not one by one
-        for (self.ids[first..last]) |id| self.ask(id);
+        const sb = self.r.tableBytes();
+        const bb = self.r.biasBytes();
+        // Small cold gathers advise their pages up front; large prefill gathers copy directly across the pool.
+        if (self.warm) for (self.ids[first..last]) |id| self.ask(id);
         for (self.ids[first..last], first..) |id, n| {
             const at = try self.r.locate(id);
             const sh = self.r.shards[at.shard];
             @memcpy(self.words[n * wb ..][0..wb], sh.words[at.row * wb ..][0..wb]);
-            @memcpy(self.scales[n * tb ..][0..tb], sh.scales[at.row * tb ..][0..tb]);
-            @memcpy(self.biases[n * tb ..][0..tb], sh.biases[at.row * tb ..][0..tb]);
+            if (sb > 0) @memcpy(self.scales[n * sb ..][0..sb], sh.scales[at.row * sb ..][0..sb]);
+            if (bb > 0) @memcpy(self.biases[n * bb ..][0..bb], sh.biases[at.row * bb ..][0..bb]);
         }
     }
 
     /// Row `id`'s three pages, best effort: a row past the last shard is refused by the copy.
     fn ask(self: *const Parts, id: u32) void {
+        if (self.w.warmer.regions.len == 0) return;
         const at = self.r.locate(id) catch return;
         const sh = self.r.shards[at.shard];
         const wb = self.r.wordBytes();
-        const tb = self.r.tableBytes();
+        const sb = self.r.tableBytes();
+        const bb = self.r.biasBytes();
         // a shard's words, scales and biases are its three warmer regions, in this order
         const region = at.shard * 3;
         self.w.warmer.warm(region, sh.words[at.row * wb ..][0..wb]);
-        self.w.warmer.warm(region + 1, sh.scales[at.row * tb ..][0..tb]);
-        self.w.warmer.warm(region + 2, sh.biases[at.row * tb ..][0..tb]);
+        if (sb > 0) self.w.warmer.warm(region + 1, sh.scales[at.row * sb ..][0..sb]);
+        if (bb > 0) self.w.warmer.warm(region + 2, sh.biases[at.row * bb ..][0..bb]);
     }
 };
 
 pub const Tables = struct {
+    gpa: std.mem.Allocator,
     rows: Rows,
     hasher: ngram.Hasher,
+    /// File-backed I/O (pread or direct through core.block_cache); `.mmap` uses the mapped shards directly.
+    store: ple_io.Store = .{},
     /// The gather's parked workers and its pages' advice; freed on deinit.
     workers: Workers,
     /// The spans the warmer covers, on the arena `init` was given.
@@ -195,14 +217,20 @@ pub const Tables = struct {
         return t.rows.tableBytes();
     }
 
+    pub fn biasBytes(t: Tables) usize {
+        return t.rows.biasBytes();
+    }
+
     /// The tables of PLE layer `layer` as the reference splits them, with the gather's workers and page advice.
     pub fn init(
         a: std.mem.Allocator,
+        gpa: std.mem.Allocator,
         ck: *core.checkpoint.Checkpoint,
         io: std.Io,
         c: *const config.Config,
         layer: usize,
         spelling: []const u8,
+        io_policy: ple_io.IoPolicy,
     ) !Tables {
         const heads = try c.ngramHeadCount();
         const ref = try config.pleRef(c);
@@ -235,7 +263,7 @@ pub const Tables = struct {
         const dims = c.ple_dim / heads;
         if (shards[0].words.len != (starts[1] - starts[0]) * dims * spec.?.bits / 8) return error.UnexpectedNgramTable;
         const sizes = Rows.split(starts);
-        var r: Rows = .{
+        const r: Rows = .{
             .shards = shards,
             .starts = starts,
             .wide = sizes.wide,
@@ -245,22 +273,42 @@ pub const Tables = struct {
             .bits = spec.?.bits,
             .group = spec.?.group,
         };
+        return fromRows(a, gpa, ck, io, c, r, io_policy);
+    }
+
+    /// The tables over `r`'s shards: the hasher, the gather's parked workers and its pages' advice.
+    pub fn fromRows(
+        a: std.mem.Allocator,
+        gpa: std.mem.Allocator,
+        ck: *const core.checkpoint.Checkpoint,
+        io: std.Io,
+        c: *const config.Config,
+        r: Rows,
+        io_policy: ple_io.IoPolicy,
+    ) !Tables {
         const live = try r.spans(a);
         errdefer a.free(live);
+        var store = try ple_io.Store.init(a, gpa, ck, io, r.shards, io_policy);
+        errdefer store.deinit();
         var t: Tables = .{
+            .gpa = gpa,
             .rows = r,
             .hasher = try ngram.Hasher.init(c),
+            .store = store,
             .workers = .{ .warmer = try host_pages.Warmer.init(a, live) },
             .live = live,
         };
         errdefer t.workers.warmer.deinit(a);
         t.workers.pool = try pool.Pool.create(a, io);
+        errdefer if (t.workers.pool) |p| p.destroy();
+        try t.workers.pool.?.prewarm(64);
         return t;
     }
 
     /// The parked workers freed and the advice's pages forgotten.
     pub fn deinit(t: *Tables, a: std.mem.Allocator) void {
         if (t.workers.pool) |p| p.destroy();
+        t.store.deinit();
         t.workers.warmer.deinit(a);
         a.free(t.live);
         t.* = undefined;
@@ -268,11 +316,14 @@ pub const Tables = struct {
 
     /// Each id's packed words, scales and biases copied into the three staging slices, in id order.
     pub fn gather(t: *Tables, ids: []const u32, words: []u8, scales: []u8, biases: []u8) !void {
+        if (t.store.mode != .mmap)
+            return ple_io.gatherDistinct(&t.rows, &t.store, t.workers.pool, t.gpa, ids, words, scales, biases);
         return t.rows.gather(&t.workers, ids, words, scales, biases);
     }
 
     /// Every byte a gather reads at runtime: the pages a checkpoint release must leave mapped.
     pub fn spans(t: *const Tables, a: std.mem.Allocator) ![]const []const u8 {
+        if (t.store.mode == .direct) return &.{};
         return t.rows.spans(a);
     }
 };
@@ -314,14 +365,7 @@ const Fake = struct {
 
     /// The same shards gathered by `threads` parked workers (null: the caller alone, as without a pool).
     fn initOn(a: std.mem.Allocator, sizes: []const usize, dims: usize, bits: u8, group: usize, threads: ?std.Io) !Fake {
-        var f: Fake = .{
-            .shards = try a.alloc(Shard, sizes.len),
-            .starts = try a.alloc(usize, sizes.len + 1),
-            .arrays = .{ &.{}, &.{}, &.{} },
-            .rows = undefined,
-            .workers = undefined,
-            .spans = &.{},
-        };
+        var f: Fake = .{ .shards = try a.alloc(Shard, sizes.len), .starts = try a.alloc(usize, sizes.len + 1), .arrays = .{ &.{}, &.{}, &.{} }, .rows = undefined, .workers = undefined, .spans = &.{} };
         const wb = dims * bits / 8;
         const tb = dims / group * 2;
         f.starts[0] = 0;
@@ -333,23 +377,10 @@ const Fake = struct {
         }
         for (sizes, 0..) |n, i| {
             const from = f.starts[i];
-            f.shards[i] = .{
-                .words = f.arrays[0][from * wb ..][0 .. n * wb],
-                .scales = f.arrays[1][from * tb ..][0 .. n * tb],
-                .biases = f.arrays[2][from * tb ..][0 .. n * tb],
-            };
+            f.shards[i] = .{ .words = f.arrays[0][from * wb ..][0 .. n * wb], .scales = f.arrays[1][from * tb ..][0 .. n * tb], .biases = f.arrays[2][from * tb ..][0 .. n * tb] };
         }
         const split = Rows.split(f.starts);
-        f.rows = .{
-            .shards = f.shards,
-            .starts = f.starts,
-            .wide = split.wide,
-            .narrow = split.narrow,
-            .extra = split.extra,
-            .dims = dims,
-            .bits = bits,
-            .group = group,
-        };
+        f.rows = .{ .shards = f.shards, .starts = f.starts, .wide = split.wide, .narrow = split.narrow, .extra = split.extra, .dims = dims, .bits = bits, .group = group };
         f.spans = try f.rows.spans(a);
         f.workers = .{ .warmer = try host_pages.Warmer.init(a, f.spans) };
         if (threads) |io| f.workers.pool = try pool.Pool.create(a, io);
@@ -366,11 +397,7 @@ const Fake = struct {
     }
 
     fn gathered(f: *Fake, a: std.mem.Allocator, ids: []const u32) !Staging {
-        const s: Staging = .{
-            .words = try a.alloc(u8, ids.len * f.rows.wordBytes()),
-            .scales = try a.alloc(u8, ids.len * f.rows.tableBytes()),
-            .biases = try a.alloc(u8, ids.len * f.rows.tableBytes()),
-        };
+        const s: Staging = .{ .words = try a.alloc(u8, ids.len * f.rows.wordBytes()), .scales = try a.alloc(u8, ids.len * f.rows.tableBytes()), .biases = try a.alloc(u8, ids.len * f.rows.biasBytes()) };
         @memset(s.words, 0);
         @memset(s.scales, 0);
         @memset(s.biases, 0);

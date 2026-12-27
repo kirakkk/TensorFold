@@ -1,3 +1,5 @@
+// Modified by kirakkk for the Windows HIP and HorizonKV port. See NOTICE.
+
 #pragma once
 
 #include "../ops/common.hpp"
@@ -174,6 +176,146 @@ __device__ void sparse_lanes(const float* q, const void* k, const void* v, const
     }
 }
 
+// Specialized group<=8 kernel: 1 wave per query head, XOR-swizzled LDS (0 conflicts), V prefetched into VGPRs.
+template <int kSparseGroup, int kKind>
+__device__ void sparse_lanes8(const float* __restrict__ q, const void* __restrict__ k, const void* __restrict__ v,
+                              const int* __restrict__ ids, long long id_stride, const int* __restrict__ count,
+                              const int* __restrict__ sparse, float* __restrict__ parts_o,
+                              float* __restrict__ parts_ms, int heads, int kv_heads, int dims, long long cap,
+                              float scale, int parts) {
+    constexpr int kHalf = (kSparseGroup + 1) / 2;
+    __shared__ __attribute__((aligned(16))) float qs[kSparseGroup][kSparseMostDims];
+    __shared__ __attribute__((aligned(16))) uint16_t kv[kSparseTile][kSparseMostDims];
+    __shared__ __attribute__((aligned(16))) float ps[kSparseGroup][kSparseTile];
+    __shared__ float fs[kSparseGroup], m[kSparseGroup], l[kSparseGroup];
+    __shared__ long long keys[kSparseTile];
+
+    const int g = blockIdx.x, r = blockIdx.y, part = blockIdx.z;
+    const int group = heads / kv_heads;
+    const int t = threadIdx.x, lane = t & 31, wave = t >> 5;
+    const int n = count[r];
+    const bool listed = ids != nullptr && sparse != nullptr && sparse[r] != 0;
+    const int lo = static_cast<int>(static_cast<long long>(part) * n / parts);
+    const int hi = static_cast<int>(static_cast<long long>(part + 1) * n / parts);
+    const long long head_base = static_cast<long long>(g) * cap * dims;
+    const __attribute__((address_space(1))) uint16_t* k16 =
+        ((const __attribute__((address_space(1))) uint16_t*)(k));
+    const __attribute__((address_space(1))) uint16_t* v16 =
+        ((const __attribute__((address_space(1))) uint16_t*)(v));
+
+    for (int i = t; i < group * dims; i += 256) {
+        const int h = i / dims, d = i % dims;
+        qs[h][d] = q[(static_cast<long long>(r) * heads + g * group + h) * dims + d] * scale;
+    }
+    if (t < kSparseGroup) {
+        m[t] = -INFINITY;
+        l[t] = 0.f;
+    }
+    const int dp = (t & 127) * 2, hv0 = (t >> 7) * kHalf;
+    float o[kHalf][2];
+#pragma unroll
+    for (int h = 0; h < kHalf; ++h) o[h][0] = o[h][1] = 0.f;
+    const int chunks = dims / 8;
+
+    for (int t0 = lo; t0 < hi; t0 += kSparseTile) {
+        const int tn = min(kSparseTile, hi - t0);
+        __syncthreads();
+        if (t < tn) keys[t] = listed ? ids[r * id_stride + t0 + t] : (t0 + t);
+        __syncthreads();
+        using u32x4 = uint32_t __attribute__((ext_vector_type(4)));
+        u32x4 v_pre[4];
+#pragma unroll
+        for (int vi = 0; vi < 4; ++vi) {
+            const int i = t + vi * 256;
+            if (i < kSparseTile * chunks) {
+                const int j = i / chunks, c = i % chunks;
+                if (j < tn) {
+                    const long long row_off = head_base + keys[j] * dims + c * 8;
+                    *reinterpret_cast<u32x4*>(&kv[j][(c ^ (j & 7)) * 8]) =
+                        *((const __attribute__((address_space(1))) u32x4*)(k16 + row_off));
+                    v_pre[vi] = *((const __attribute__((address_space(1))) u32x4*)(v16 + row_off));
+                }
+            }
+        }
+        __syncthreads();
+
+        const int h = wave;
+        if (h < group) {
+            float sc = 0.f;
+            const bool live = lane < tn;
+            if (live) {
+#pragma unroll 4
+                for (int d = 0; d < dims; d += 4) {
+                    const int c = d >> 3, sub = (d >> 2) & 1;
+                    const uint2 w = *reinterpret_cast<const uint2*>(&kv[lane][((c ^ (lane & 7)) * 8) + sub * 4]);
+                    const float4 x = *reinterpret_cast<const float4*>(&qs[h][d]);
+                    sc += x.x * lanes_widen<kKind>(w.x & 0xffff);
+                    sc += x.y * lanes_widen<kKind>(w.x >> 16);
+                    sc += x.z * lanes_widen<kKind>(w.y & 0xffff);
+                    sc += x.w * lanes_widen<kKind>(w.y >> 16);
+                }
+            }
+            float top = live ? sc : -INFINITY;
+#pragma unroll
+            for (int mask = 16; mask > 0; mask >>= 1) top = fmaxf(top, __shfl_xor(top, mask, 32));
+            top = fmaxf(top, m[h]);
+            const float e = live ? expf(sc - top) : 0.f;
+            float sum = e;
+#pragma unroll
+            for (int mask = 16; mask > 0; mask >>= 1) sum += __shfl_xor(sum, mask, 32);
+            ps[h][lane] = e;
+            if (lane == 0) {
+                const float f = expf(m[h] - top);
+                fs[h] = f;
+                l[h] = l[h] * f + sum;
+                m[h] = top;
+            }
+        }
+        __syncthreads();
+
+#pragma unroll
+        for (int vi = 0; vi < 4; ++vi) {
+            const int i = t + vi * 256;
+            if (i < kSparseTile * chunks) {
+                const int j = i / chunks, c = i % chunks;
+                if (j < tn) *reinterpret_cast<u32x4*>(&kv[j][c * 8]) = v_pre[vi];
+            }
+        }
+        __syncthreads();
+
+        if (dp < dims) {
+#pragma unroll
+            for (int hh = 0; hh < kHalf; ++hh) {
+                const float f = fs[hv0 + hh];
+                o[hh][0] *= f;
+                o[hh][1] *= f;
+            }
+            for (int j = 0; j < tn; ++j) {
+                const uint32_t w = *reinterpret_cast<const uint32_t*>(&kv[j][dp]);
+                const float v0 = lanes_widen<kKind>(w & 0xffff), v1 = lanes_widen<kKind>(w >> 16);
+#pragma unroll
+                for (int hh = 0; hh < kHalf; ++hh) {
+                    const float p = ps[hv0 + hh][j];
+                    o[hh][0] += p * v0;
+                    o[hh][1] += p * v1;
+                }
+            }
+        }
+    }
+    __syncthreads();
+    for (int hh = 0; hh < kHalf; ++hh) {
+        if (hv0 + hh >= group || dp >= dims) continue;
+        const long long out = (static_cast<long long>(r) * heads + g * group + hv0 + hh) * parts + part;
+        parts_o[out * dims + dp] = o[hh][0];
+        parts_o[out * dims + dp + 1] = o[hh][1];
+    }
+    if (t < group) {
+        const long long out = (static_cast<long long>(r) * heads + g * group + t) * parts + part;
+        parts_ms[out * 2] = m[t];
+        parts_ms[out * 2 + 1] = l[t];
+    }
+}
+
 extern "C" __global__ void __launch_bounds__(kSparseWaves * 32, 2)
 tf_fn_sparse_lanes6_f16(const float* q, const void* k, const void* v, const int* ids, long long id_stride,
                           const int* count, const int* sparse, float* parts_o, float* parts_ms, int heads,
@@ -188,6 +330,22 @@ tf_fn_sparse_lanes6_bf16(const float* q, const void* k, const void* v, const int
                           int kv_heads, int dims, long long cap, float scale, int parts) {
     sparse_lanes<6, 2>(q, k, v, ids, id_stride, count, sparse, parts_o, parts_ms, heads, kv_heads, dims, cap, scale,
                            parts);
+}
+
+extern "C" __global__ void __launch_bounds__(kSparseWaves * 32, 2)
+tf_fn_sparse_lanes8_f16(const float* q, const void* k, const void* v, const int* ids, long long id_stride,
+                          const int* count, const int* sparse, float* parts_o, float* parts_ms, int heads,
+                          int kv_heads, int dims, long long cap, float scale, int parts) {
+    sparse_lanes8<8, 1>(q, k, v, ids, id_stride, count, sparse, parts_o, parts_ms, heads, kv_heads, dims, cap, scale,
+                        parts);
+}
+
+extern "C" __global__ void __launch_bounds__(kSparseWaves * 32, 2)
+tf_fn_sparse_lanes8_bf16(const float* q, const void* k, const void* v, const int* ids, long long id_stride,
+                          const int* count, const int* sparse, float* parts_o, float* parts_ms, int heads,
+                          int kv_heads, int dims, long long cap, float scale, int parts) {
+    sparse_lanes8<8, 2>(q, k, v, ids, id_stride, count, sparse, parts_o, parts_ms, heads, kv_heads, dims, cap, scale,
+                        parts);
 }
 
 extern "C" __global__ void __launch_bounds__(kSparseWaves * 32, 2)

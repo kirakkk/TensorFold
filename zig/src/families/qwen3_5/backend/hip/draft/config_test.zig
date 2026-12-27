@@ -1,3 +1,5 @@
+// Modified by kirakkk for the Windows HIP and HorizonKV port. See NOTICE.
+
 //! The HIP drafter's config against the 27B target: the stock DFlash2 file parses, each malformed one is refused.
 
 const std = @import("std");
@@ -118,9 +120,14 @@ test "a norm epsilon or RoPE base that is zero, negative or past f32 is refused"
 }
 
 test "the target geometry comes from the HIP model spec" {
-    var s: config.Spec = undefined;
-    s.hidden = 5120;
-    s.n_layers = 64;
-    s.vocab = 248320;
+    const s: struct { hidden: usize, n_layers: usize, vocab: usize } = .{ .hidden = 5120, .n_layers = 64, .vocab = 248320 };
     try std.testing.expectEqual(q27, config.Target.of(s));
+}
+
+test "is_causal parses as the drafter's block mask; a non-boolean is refused" {
+    try std.testing.expect(!(try Config.parse(gpa, stock, q27)).causal);
+    const causal = try edited("\"head_dim\"", "\"is_causal\": true, \"head_dim\"");
+    defer gpa.free(causal);
+    try std.testing.expect((try Config.parse(gpa, causal, q27)).causal);
+    try refused(error.BadDraftConfig, "\"head_dim\"", "\"is_causal\": 1, \"head_dim\"");
 }

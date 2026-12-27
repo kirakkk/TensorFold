@@ -1,5 +1,7 @@
+# Modified by kirakkk to keep graph paths portable on Windows. See NOTICE.
+
 """Which compile steps reach each Zig source, from `zig build -Denv-graph`: the release server, tools or tests."""
-import os
+import posixpath
 import re
 import subprocess
 import tempfile
@@ -38,7 +40,7 @@ def parse(text: str) -> tuple[dict[int, str], dict[int, dict[str, int]], list[tu
     for line in text.splitlines():
         f = line.split("\t")
         if f[0] == "M":
-            roots[int(f[1])] = f[2]
+            roots[int(f[1])] = f[2].replace("\\", "/")
             imports.setdefault(int(f[1]), {})
         elif f[0] == "I":
             imports.setdefault(int(f[1]), {})[f[2]] = int(f[3])
@@ -112,7 +114,7 @@ def reach_section(text: str, files: "Imports", scopes: tuple[str, ...], found: d
             found.setdefault(rel, set()).add(scope)
             for target in files.of(rel, tests):
                 if target.endswith(".zig"):
-                    nxt = (module, os.path.normpath(os.path.join(os.path.dirname(rel), target)))
+                    nxt = (module, posixpath.normpath(posixpath.join(posixpath.dirname(rel), target)))
                 elif target in imports.get(module, {}) and roots.get(imports[module][target], "-") != "-":
                     dep = imports[module][target]
                     nxt = (dep, roots[dep])

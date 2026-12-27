@@ -1,3 +1,5 @@
+// Modified by kirakkk for the Windows HIP and HorizonKV port. See NOTICE.
+
 //! Flash Next for the kernel tests: the dimensions, the caches a stream holds, the window plan and the mixers.
 const cfg_mod = @import("config.zig");
 
@@ -9,3 +11,4 @@ pub const mixers = @import("hip/mixers.zig");
 pub const model = @import("hip/model.zig");
 pub const tables = @import("hip/tables.zig");
 pub const ngram = @import("hip/ngram.zig");
+pub const kv_tier_store = @import("kv_tier_store.zig");

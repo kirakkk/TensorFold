@@ -1,3 +1,5 @@
+// Modified by kirakkk for the Windows HIP and HorizonKV port. See NOTICE.
+
 //! A captured step's vote: each rank's word on its recording, gathered in buffers kept from startup.
 
 const std = @import("std");
@@ -51,6 +53,9 @@ pub fn Recorded(comptime Out: type) type {
     return struct { vote: collective.Vote, split: ?graph_split.Split = null, out: Out = undefined };
 }
 
+/// The active graph recorder on this thread while `record` captures `body(ctx)` (null when eager or replaying).
+pub threadlocal var active_recorder: ?*graph_split.Recorder = null;
+
 /// `body(ctx)` recorded, nothing run, `tp.*` swapped meanwhile: kept, declined (a cut, `decline`) or failed (OOM).
 pub fn record(
     comptime Out: type,
@@ -65,7 +70,10 @@ pub fn record(
     rec.begin() catch return .{ .vote = .declined };
     const inner = tp.*;
     tp.* = rec.comm();
+    const prev_rec = active_recorder;
+    active_recorder = &rec;
     const got = body(ctx);
+    active_recorder = prev_rec;
     tp.* = inner;
     var split = (rec.finish() catch null) orelse return .{ .vote = .declined };
     const out = got catch |err| {

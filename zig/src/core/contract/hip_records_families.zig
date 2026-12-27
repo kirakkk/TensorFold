@@ -1,8 +1,11 @@
+// Modified by kirakkk for the Windows HIP and HorizonKV port. See NOTICE.
+
 //! The HIP families' gate-5 records, one array a family (`hip_records_<family>.zig`); hip_records.zig joins them.
 const std = @import("std");
 const Record = @import("hip_records.zig").Record;
 
 pub const records = .{
+    @import("hip_records_exl3_w4a8_ptw1.zig").records,
     @import("hip_records_glm_ocr.zig").records,
     @import("hip_records_inkling2.zig").records,
     @import("hip_records_inkling2_loop.zig").records,
@@ -33,6 +36,10 @@ test "HIP record counts stay pinned in their owning files" {
         @import("hip_records_dsv41.zig").records.len,
         @import("hip_records_embed.zig").records.len,
         @import("hip_records_exl3.zig").records.len,
+        @import("hip_records_exl3_prefill.zig").records.len,
+        @import("hip_records_exl3_fused.zig").records.len,
+        @import("hip_records_exl3_fp8.zig").records.len,
+        @import("hip_records_exl3_w4a8_ptw1.zig").records.len,
         @import("hip_records_gdn.zig").records.len,
         @import("hip_records_glm_ocr.zig").records.len,
         @import("hip_records_inkling2.zig").records.len,

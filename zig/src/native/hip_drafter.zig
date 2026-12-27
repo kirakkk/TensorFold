@@ -1,3 +1,5 @@
+// Modified by kirakkk for the Windows HIP and HorizonKV port. See NOTICE.
+
 //! --drafter on the HIP host: its refusals before any load, and the family's DFlash2 drafter behind Drafted.
 const std = @import("std");
 const api = @import("engine_api");
@@ -153,12 +155,12 @@ test "--drafter passes the group check on one rank at 4 bits; --drafter-bits 0 i
     try std.testing.expect(groupRefusal(a, .{ .dir = "d", .model_type = "qwen3_5", .tp = 2, .drafter_bits = 0 }) == null);
 }
 
-test "--drafter loads on the dense qwen3_5 family; every other HIP family refuses it by name before it loads" {
+test "--drafter loads on the dense qwen3_5 family and Flash Next; every other HIP family refuses it by name" {
     const drafted: api.Open = .{ .dir = "d", .model_type = "qwen3_5", .drafter = "/models/drafter" };
     try std.testing.expect(refused(qwen35.native, drafted) == null);
+    try std.testing.expect(refused(flashnext.native, drafted) == null);
     const by_name = .{
         .{ qwen35.native_moe, "--drafter: qwen3_5_moe checkpoints load no DFlash2 drafter on HIP; serve without --drafter" },
-        .{ flashnext.native, "--drafter: qwen4_exp checkpoints load no DFlash2 drafter on HIP; serve without --drafter" },
         .{ nemotron.native, "--drafter: nemotron_h checkpoints load no DFlash2 drafter on HIP; serve without --drafter" },
     };
     inline for (by_name) |f| try std.testing.expectEqualStrings(f[1], refused(f[0], drafted) orelse "");

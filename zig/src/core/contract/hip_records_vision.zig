@@ -1,3 +1,5 @@
+// Modified by kirakkk for the Windows HIP and HorizonKV port. See NOTICE.
+
 //! Measured resources of the shared vision kernels, in limits.rdna order.
 const Record = @import("hip_records.zig").Record;
 
@@ -86,18 +88,18 @@ pub const records = [12]Record{
     .{
         .launch = .{ .name = "vision tf_vl_layout", .symbol = "tf_vl_layout", .image = "ops", .threads = 256 },
         .usage = .{
-            .{ .vgprs = 15, .sgprs = 27, .lds = 0, .private = 0, .bound = 256, .wave = 32 },
-            .{ .vgprs = 15, .sgprs = 27, .lds = 0, .private = 0, .bound = 256, .wave = 32 },
-            .{ .vgprs = 15, .sgprs = 27, .lds = 0, .private = 0, .bound = 256, .wave = 32 },
+            .{ .vgprs = 15, .sgprs = 26, .lds = 0, .private = 0, .bound = 256, .wave = 32 },
+            .{ .vgprs = 15, .sgprs = 26, .lds = 0, .private = 0, .bound = 256, .wave = 32 },
+            .{ .vgprs = 15, .sgprs = 26, .lds = 0, .private = 0, .bound = 256, .wave = 32 },
             .{ .vgprs = 15, .sgprs = 32, .lds = 0, .private = 0, .bound = 256, .wave = 32 },
         },
     },
     .{
         .launch = .{ .name = "vision tf_vl_resize", .symbol = "tf_vl_resize", .image = "ops", .threads = 256 },
         .usage = .{
-            .{ .vgprs = 27, .sgprs = 31, .lds = 0, .private = 0, .bound = 256, .wave = 32 },
-            .{ .vgprs = 27, .sgprs = 31, .lds = 0, .private = 0, .bound = 256, .wave = 32 },
-            .{ .vgprs = 27, .sgprs = 31, .lds = 0, .private = 0, .bound = 256, .wave = 32 },
+            .{ .vgprs = 27, .sgprs = 32, .lds = 0, .private = 0, .bound = 256, .wave = 32 },
+            .{ .vgprs = 27, .sgprs = 32, .lds = 0, .private = 0, .bound = 256, .wave = 32 },
+            .{ .vgprs = 27, .sgprs = 32, .lds = 0, .private = 0, .bound = 256, .wave = 32 },
             .{ .vgprs = 27, .sgprs = 38, .lds = 0, .private = 0, .bound = 256, .wave = 32 },
         },
     },

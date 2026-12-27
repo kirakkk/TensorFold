@@ -1,3 +1,5 @@
+// Modified by kirakkk for the Windows HIP and HorizonKV port. See NOTICE.
+
 //! Device-free admission and layout checks for the two LightOnOCR Qwen image towers.
 const std = @import("std");
 const v = @import("qwen_hip.zig");
@@ -50,6 +52,11 @@ test "LightOnOCR Qwen towers admit their separate graphs and account for widened
     var other = small;
     other.hidden = 1152;
     other.heads = 16;
+    other.depth = 27;
+    other.intermediate = 4304;
+    other.out_hidden = 2048;
+    try v.check(other);
+    other.heads = 12; // 96-wide heads remain unsupported
     try std.testing.expectError(error.UnsupportedQwenVision, v.check(other));
     try std.testing.expectError(error.BadImagePatches, v.scratchBytes(small, 0));
     try std.testing.expectError(error.BadImagePatches, v.scratchBytes(small, v.max_patches + 1));

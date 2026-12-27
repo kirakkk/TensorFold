@@ -1,3 +1,5 @@
+// Modified by kirakkk for the Windows HIP and HorizonKV port. See NOTICE.
+
 //! Typed launches of the model-free kernels: shapes checked here, as the kernels trust them; `Ops` holds them.
 
 const std = @import("std");
@@ -14,6 +16,7 @@ const moe = @import("moe.zig");
 const draw = @import("draw.zig");
 const tp = @import("tp.zig");
 pub const mamba = @import("mamba.zig");
+pub const exl3 = @import("exl3.zig");
 /// The DFlash2 drafter's ops (tap gathers, key ring, dynamic conv, block attention).
 pub const draft = @import("draft.zig");
 
@@ -36,6 +39,8 @@ pub const Ops = struct {
     prefill: bool = false,
     /// A lane round's forward: decode tiles at any row count, so a row's bits ignore the rows it shares a round with.
     window: bool = false,
+    /// false keeps this mixer's dense EXL3 projections FP16 under exl3_int8=on (QSA layers).
+    dense_int8: bool = true,
     /// rocBLAS on this stream, for bf16 projections (null: the model has none).
     blas: ?*const @import("../blas.zig").Blas = null,
 
@@ -48,6 +53,8 @@ pub const Ops = struct {
     pub const projectRoutedRelu2 = products.projectRoutedRelu2;
     pub const projectRoutedPlainRelu2 = products.projectRoutedPlainRelu2;
     pub const embedRows = products.embedRows;
+    pub const embedRowsCopies = products.embedRowsCopies;
+    pub const embedRowsCopiesStrided = products.embedRowsCopiesStrided;
     pub const affine = products.affine;
     pub const affineGroup = products.affineGroup;
     pub const affineRoutedAct = products.affineRoutedAct;
@@ -55,6 +62,13 @@ pub const Ops = struct {
     pub const embedAffine = products.embedAffine;
     pub const denseRows = products.denseRows;
     pub const denseGemm = products.denseGemm;
+
+    /// This Ops with W4A8 dense projections off (exact FP16 WMMA), MoE INT8 unchanged.
+    pub fn exactDense(o: Ops) Ops {
+        var e = o;
+        e.dense_int8 = false;
+        return e;
+    }
 
     /// Whether decode.hip's merged launches are on.
     pub fn fused(o: Ops) bool {
@@ -80,6 +94,7 @@ pub const Ops = struct {
     pub const gdnGatePrefill = recurrence.gdnGatePrefill;
     pub const gdnGate = recurrence.gdnGate;
     pub const gatedDelta = recurrence.gatedDelta;
+    pub const gatedDeltaF16 = recurrence.gatedDeltaF16;
     pub const rms = norms.rms;
     pub const rms2 = norms.rms2;
     pub const gnormOut = norms.gnormOut;

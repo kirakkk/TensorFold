@@ -1,3 +1,5 @@
+// Modified by kirakkk for the Windows HIP and HorizonKV port. See NOTICE.
+
 // Flash Attention 2 prefill: a block owns 16 query rows and walks the keys in order with an online softmax.
 
 #include <hip/hip_bfloat16.h>
@@ -329,8 +331,8 @@ fa_prefill(const float* __restrict__ q, const Cache* __restrict__ k, const Cache
     constexpr int kWarps = kFaThreads / 32;
     constexpr int kQLd = fa_ld<fa_q_t<Cache>>();
     constexpr int kKLd = fa_ld<Cache>();
-    __shared__ alignas(16) fa_q_t<Cache> sQ[kBr * kQLd];
-    __shared__ alignas(16) Cache sK[Bc * kKLd];
+    alignas(16) __shared__ fa_q_t<Cache> sQ[kBr * kQLd];
+    alignas(16) __shared__ Cache sK[Bc * kKLd];
     __shared__ float sP[kBr * Bc];
     __shared__ float sM[kBr];
     __shared__ float sL[kBr];

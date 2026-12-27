@@ -1,3 +1,5 @@
+// Modified by kirakkk for the Windows HIP and HorizonKV port. See NOTICE.
+
 //! Flash Next's checkpoint onto a HIP rank: each tensor read from the mapped shards, cut to the rank, uploaded.
 const std = @import("std");
 const hip = @import("hip");
@@ -308,6 +310,15 @@ fn draftSpans(a: Allocator) ![]Span {
 /// The draft vocabulary as token ids.
 pub fn draftIds(a: Allocator) ![]u32 {
     return core.proposal_vocab.legacy.ids(a, draft_ids, .{ .vocab = 248320 });
+}
+
+/// A draft head's token ids: the whole vocabulary in order, the EXL3 draft rows, else the draft vocabulary.
+pub fn headIds(a: Allocator, rows: usize, vocab: usize) ![]u32 {
+    if (rows == @import("draft_head.zig").rows) return @import("draft_head.zig").ids(a);
+    if (rows != vocab) return draftIds(a);
+    const ids = try a.alloc(u32, vocab);
+    for (ids, 0..) |*id, i| id.* = @intCast(i);
+    return ids;
 }
 
 test "the draft ids are one allocation of the vocabulary's length" {

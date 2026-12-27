@@ -1,7 +1,10 @@
+// Modified by kirakkk for the Windows HIP and HorizonKV port. See NOTICE.
+
 //! Flash Next for the native server on HIP: the checkpoint and its rank's bytes admitted before anything loads.
 const std = @import("std");
 const hip = @import("hip");
 const lanes = @import("lanes");
+const serve = @import("hip_serve");
 const config = @import("../config.zig");
 const index = @import("../index.zig");
 const plan = @import("plan.zig");
@@ -9,19 +12,23 @@ const Spec = @import("../spec.zig").Spec;
 const Engine = @import("engine.zig").Engine;
 const cache = @import("cache.zig");
 const lanes_mod = @import("lanes.zig");
+const vision = @import("vision.zig");
 const worker = @import("worker.zig");
+const native_draft = @import("native_draft.zig");
 
 pub const model_type = "qwen4_exp";
 /// Most MTP drafts `--mtp-drafts` may ask of the head.
 pub const mtp_max_drafts = @import("facts.zig").mtp_max_drafts;
-/// The MLX affine checkpoints the plan admits; the HIP products read 2- to 8-bit codes in groups of 32 to 128.
-pub const formats: []const []const u8 = &.{ "mlx-q3g32", "mlx-q4g32", "mlx-q6g32" };
+/// The MLX affine checkpoints the plan admits (2- to 8-bit codes in groups of 32 to 128), and EXL3 mul1 on one GPU.
+pub const formats: []const []const u8 = &.{ "mlx-q3g32", "mlx-q4g32", "mlx-q6g32", "exl3" };
 /// Positions a stream holds when neither --context nor the checkpoint's config names a window.
 pub const default_context: i64 = 32768;
 /// The engine cuts prompts itself.
 pub const prefill_step: u32 = 0;
 /// Flash Next's MTP floor on one RDNA 3.5 GPU serving alone, unless `--mtp-confidence` says otherwise.
 pub const mtp_confidence_rdna3_5: f64 = 0.8;
+/// --drafter loads a DFlash2 drafter (Qwen4-35B-A3B-Dflash2) over the engine's taps, on one rank.
+pub const takes_drafter = true;
 /// Device bytes a rank keeps for the forward's scratch until the engine counts its own.
 pub const scratch_bytes: u64 = 2 << 30;
 
@@ -34,6 +41,9 @@ pub const Loaded = struct {
     deinit: *const fn (*anyopaque) void,
     streams: usize,
     startup: []const u8,
+    offer: serve.Offer = .{},
+    /// The DFlash2 drafter --drafter loaded, its taps filling the streams' rings (null: none).
+    drafter: ?lanes.drafter.Drafter = null,
 };
 
 pub const Refused = error{Refused};
@@ -59,15 +69,105 @@ pub const Verdict = struct {
 
 /// Admits `c` with the index text `index_json` on rank `rank` of `world` at `window` positions in `room` bytes.
 pub fn admit(a: std.mem.Allocator, gpa: std.mem.Allocator, c: *const config.Config, index_json: []const u8, world: u32, rank: u32, window: u64, room: u64, problem: *[]const u8) Refused!Verdict {
+    return admitWithPolicy(a, gpa, c, index_json, world, rank, window, room, .{}, problem);
+}
+
+/// `admit` with load-time `policy`: when `policy.kv != .device`, decouples context length from VRAM.
+pub fn admitWithPolicy(
+    a: std.mem.Allocator,
+    gpa: std.mem.Allocator,
+    c: *const config.Config,
+    index_json: []const u8,
+    world: u32,
+    rank: u32,
+    window: u64,
+    room: u64,
+    policy: hip.Policy,
+    problem: *[]const u8,
+) Refused!Verdict {
     const spec = c.global_affine;
     if (spec.group != 32) return refuse(a, problem, "Flash Next on HIP reads group-32 MLX affine checkpoints; this one has groups of {d}", .{spec.group});
     _ = index.admit(gpa, index_json, c) catch |err| return refuse(a, problem, "the checkpoint's index lacks a Flash Next tensor ({s})", .{@errorName(err)});
     const w = plan.weights(c, spec, world) catch |err| return refuse(a, problem, "--tp {d} does not split Flash Next's heads, experts and vocabulary evenly ({s})", .{ world, @errorName(err) });
-    const token = plan.tokenBytes(c, world, 2) catch return refuse(a, problem, "Flash Next's layer types are unreadable", .{});
-    const stream = plan.streamBytes(c, world) catch return refuse(a, problem, "Flash Next's DeltaNet heads do not split over --tp {d}", .{world});
+    const token = if (policy.kv == .device)
+        plan.tokenBytes(c, world, 2) catch return refuse(a, problem, "Flash Next's layer types are unreadable", .{})
+    else
+        plan.tieredTokenBytes(c, world) catch return refuse(a, problem, "Flash Next's layer types are unreadable", .{});
+    const stream = if (policy.kv == .device)
+        plan.streamBytes(c, world) catch return refuse(a, problem, "Flash Next's DeltaNet heads do not split over --tp {d}", .{world})
+    else
+        plan.tieredStreamBytes(c, world, 2, policy.kv_window, policy.kv_hot_blocks) catch return refuse(a, problem, "Flash Next's DeltaNet heads do not split over --tp {d}", .{world});
     const most = plan.Fit.window(room, w.device(rank), scratch_bytes, token, stream);
     return .{ .spec = spec, .weights = w.device(rank), .host = w.host, .most = most, .fits = most >= window };
 }
+
+/// Checks VRAM, host RAM, and NVMe disk budgets together and refuses any overcommit with the exact bottleneck.
+pub fn admitResources(
+    a: std.mem.Allocator,
+    c: *const config.Config,
+    world: u32,
+    window: u64,
+    policy: hip.Policy,
+    weights_vram: u64,
+    vram_room: u64,
+    host_avail: u64,
+    nvme_avail: u64,
+    want_streams: u64,
+    problem: *[]const u8,
+) Refused!plan.TierFit {
+    const mode: plan.TierMode = switch (policy.kv) {
+        .device => .device,
+        .host => .host,
+        .nvme => .nvme,
+    };
+    const fit = plan.admitTiered(
+        c,
+        world,
+        2,
+        window,
+        mode,
+        policy.kv_window,
+        policy.kv_hot_blocks,
+        policy.kv_host_mib,
+        weights_vram,
+        scratch_bytes,
+        vram_room,
+        host_avail,
+        nvme_avail,
+        want_streams,
+    ) catch |err| return refuse(a, problem, "Flash Next tiered admission failed ({s})", .{@errorName(err)});
+    fit.checkOvercommit(want_streams) catch |err| switch (err) {
+        error.VramOvercommit => return refuse(
+            a,
+            problem,
+            "Flash Next kv={t} at {d} tokens needs {d:.2} GiB VRAM/stream ({d} fit of {d} requested)",
+            .{ policy.kv, window, gibs(fit.vram_per_stream), fit.vram_fit, want_streams },
+        ),
+        error.HostOvercommit => return refuse(
+            a,
+            problem,
+            "Flash Next kv={t} at {d} tokens needs {d:.2} GiB host RAM/stream and {d:.2} GiB is available ({d} fit of {d})",
+            .{ policy.kv, window, gibs(fit.host_per_stream), gibs(host_avail), fit.host_fit, want_streams },
+        ),
+        error.NvmeOvercommit => return refuse(
+            a,
+            problem,
+            "Flash Next kv=nvme at {d} tokens needs {d:.2} GiB disk/stream and {d:.2} GiB is free ({d} fit of {d})",
+            .{ window, gibs(fit.nvme_per_stream), gibs(nvme_avail), fit.nvme_fit, want_streams },
+        ),
+    };
+    return fit;
+}
+
+fn hostAvailableBytes(gpa: std.mem.Allocator, io: std.Io) u64 {
+    if (@import("builtin").os.tag != .linux) return std.math.maxInt(u64);
+    const text = hip.admission.procText(gpa, io, "/proc/meminfo") orelse return std.math.maxInt(u64);
+    defer gpa.free(text);
+    const m = hip.admission.meminfo(text) orelse return std.math.maxInt(u64);
+    return m.available;
+}
+
+const diskAvailableBytes = @import("disk_space.zig").available;
 
 fn readIndex(a: std.mem.Allocator, io: std.Io, dir: []const u8) ![]u8 {
     const path = try std.fs.path.join(a, &.{ dir, "model.safetensors.index.json" });
@@ -97,8 +197,18 @@ fn check(
     var c = config.Config.read(gpa, io, dir) catch |err| return refuse(a, problem, "{s} is not a Flash Next checkpoint the HIP engine reads ({s})", .{ dir, @errorName(err) });
     defer c.deinit();
     const text = readIndex(a, io, dir) catch |err| return refuse(a, problem, "cannot read {s}/model.safetensors.index.json ({s})", .{ dir, @errorName(err) });
-    const bytes = cardRoom(gpa, io, dev) catch |err| return refuse(a, problem, "the native HIP engine cannot read the GPU's memory ({s})", .{@errorName(err)});
-    const v = admit(a, gpa, &c, text, o.world, o.rank, o.window, bytes, problem) catch |err| return err;
+    var bytes = cardRoom(gpa, io, dev) catch |err| return refuse(a, problem, "the native HIP engine cannot read the GPU's memory ({s})", .{@errorName(err)});
+    if (@hasField(@TypeOf(o), "vision")) if (o.vision) |lim| {
+        if (vision.Vision.config(gpa, io, dir)) |vc| {
+            const vb = vision.Vision.bytes(vc.c, lim) catch |err| return refuse(a, problem, "Flash Next vision limits invalid ({s})", .{@errorName(err)});
+            bytes -|= vb;
+        } else |err| switch (err) {
+            error.NoQwenVision => {},
+            else => return refuse(a, problem, "Flash Next vision config unreadable ({s})", .{@errorName(err)}),
+        }
+    };
+    if (c.format == .exl3) return checkExl3(a, gpa, io, &c, text, o, dev.policy, bytes, problem);
+    const v = admitWithPolicy(a, gpa, &c, text, o.world, o.rank, o.window, bytes, dev.policy, problem) catch |err| return err;
     if (!v.fits) return refuse(
         a,
         problem,
@@ -108,6 +218,33 @@ fn check(
             "lower --context, add ranks (--tp), or use a lower-bit checkpoint",
         .{ v.spec.bits, o.world, gibs(v.weights), gibs(v.host), gibs(scratch_bytes), gibs(bytes), o.window, v.most },
     );
+    if (dev.policy.kv != .device) {
+        const host_avail = hostAvailableBytes(gpa, io);
+        const nvme_avail = if (dev.policy.kv == .nvme) diskAvailableBytes(dev.policy.kv_dir.slice() orelse "/tmp") else std.math.maxInt(u64);
+        _ = try admitResources(a, &c, o.world, o.window, dev.policy, v.weights, bytes, host_avail, nvme_avail, 1, problem);
+    }
+}
+
+/// An EXL3 checkpoint's admission (exl3_admit.zig): one rank, its names, its bytes and tiered resources in `room`.
+fn checkExl3(a: std.mem.Allocator, gpa: std.mem.Allocator, io: std.Io, c: *const config.Config, text: []const u8, o: anytype, policy: hip.Policy, room: u64, problem: *[]const u8) Refused!void {
+    var missing: []const u8 = "";
+    const v = @import("exl3_admit.zig").admitWithPolicy(a, c, text, o.world, o.window, room, scratch_bytes, policy, &missing) catch |err| return switch (err) {
+        error.Exl3OneRank => refuse(a, problem, "Flash Next EXL3 on HIP serves on one GPU; serve without --tp", .{}),
+        error.MissingExl3Tensor => refuse(a, problem, "the EXL3 checkpoint's index lacks {s}", .{missing}),
+        else => refuse(a, problem, "the EXL3 checkpoint's index is unreadable ({s})", .{@errorName(err)}),
+    };
+    if (!v.fits) return refuse(
+        a,
+        problem,
+        "Flash Next EXL3 holds {d:.2} GiB of weights ({d:.1} GiB of n-gram tables in host memory) and {d:.1} GiB of " ++
+            "scratch, of the {d:.2} GiB this card grants: a {d}-token window does not fit (at most {d}); lower --context",
+        .{ gibs(v.weights), gibs(v.host), gibs(scratch_bytes), gibs(room), o.window, v.most },
+    );
+    if (policy.kv != .device) {
+        const host_avail = hostAvailableBytes(gpa, io);
+        const nvme_avail = if (policy.kv == .nvme) diskAvailableBytes(policy.kv_dir.slice() orelse "/tmp") else std.math.maxInt(u64);
+        _ = try admitResources(a, c, o.world, o.window, policy, v.weights, room, host_avail, nvme_avail, 1, problem);
+    }
 }
 
 /// The positions a stream holds: the window and a verify's rows past it, on 64.
@@ -134,11 +271,12 @@ fn engineOf(
         .chunk = @max(dev.policy.prefill_step, dev.policy.fill_rows),
         .fallback = if (dev.fallback_step) |s| @max(s, dev.policy.fill_rows) else null,
         .want = @max(o.streams, 1),
+        .vision = if (@hasField(@TypeOf(o), "vision")) o.vision else null,
     });
 }
 
 /// One rank's engine at the window every rank took, and the streams every rank's memory holds.
-const Prepared = struct { e: *Engine, window: usize, fit: usize, per: usize, room: u64, shared: bool = false };
+const Prepared = struct { e: *Engine, window: usize, fit: usize, per: usize, room: u64, shared: bool = false, why: []const u8 = "" };
 
 /// Every rank, in steps over the link: rank 0's window, this rank's admission and engine, then the streams that fit.
 fn prepare(
@@ -177,9 +315,29 @@ fn prepare(
         .{@errorName(err)},
     );
     const room = pool.room(hip.usage(false).device);
-    const per = e.streamBytes(capacity(mine.window));
+    const has_drafter = @hasField(@TypeOf(o), "drafter") and o.drafter != null;
+    const per = e.streamBytesFor(capacity(mine.window), !has_drafter);
+    var local_fit: u64 = room / per;
+    var why: []const u8 = std.fmt.allocPrint(a, "{d:.2} GiB of VRAM a stream, {d:.2} GiB left", .{ gibs(per), gibs(room) }) catch "";
+    if (dev.policy.kv != .device) {
+        const cap = capacity(mine.window);
+        const host_per = plan.tieredHostBytes(&e.cfg, mine.world, e.act.size(), cap, dev.policy.kv == .host, e.o.policy.kv_host_mib) catch std.math.maxInt(u64);
+        const host_avail = hostAvailableBytes(gpa, io);
+        if (host_per > 0 and host_avail / host_per < local_fit) {
+            local_fit = host_avail / host_per;
+            why = std.fmt.allocPrint(a, "{d:.2} GiB of host RAM a stream, {d:.2} GiB available", .{ gibs(host_per), gibs(host_avail) }) catch "";
+        }
+        if (dev.policy.kv == .nvme) {
+            const disk_per = plan.tieredDiskBytes(&e.cfg, mine.world, e.act.size(), cap) catch std.math.maxInt(u64);
+            const disk_avail = diskAvailableBytes(dev.policy.kv_dir.slice() orelse "/tmp");
+            if (disk_per > 0 and disk_avail / disk_per < local_fit) {
+                local_fit = disk_avail / disk_per;
+                why = std.fmt.allocPrint(a, "{d:.2} GiB of kv_dir disk a stream, {d:.2} GiB free", .{ gibs(disk_per), gibs(disk_avail) }) catch "";
+            }
+        }
+    }
     // the least over the ranks: a follower takes a stream's caches when rank 0 begins it
-    const fit: usize = @intCast((try steps.together(a, .{ room / per, 0 }, .least, problem))[0]);
+    const fit: usize = @intCast((try steps.together(a, .{ local_fit, 0 }, .least, problem))[0]);
     // every rank holds the same least, so every rank refuses here alike
     if (fit == 0) return refuse(
         a,
@@ -189,7 +347,7 @@ fn prepare(
         .{ mine.window, gibs(per), gibs(room) },
     );
     const shared = hip.admission.sharesHost(gpa, io, e.ctx);
-    return .{ .e = e, .window = mine.window, .fit = fit, .per = per, .room = room, .shared = shared };
+    return .{ .e = e, .window = mine.window, .fit = fit, .per = per, .room = room, .shared = shared, .why = why };
 }
 
 const Owned = struct {
@@ -197,6 +355,7 @@ const Owned = struct {
     e: *Engine,
     fx: *lanes_mod.Fx,
     startup: []const u8,
+    draft: ?*native_draft.Draft = null,
 
     fn release(p: *anyopaque) void {
         const own: *Owned = @ptrCast(@alignCast(p));
@@ -207,6 +366,7 @@ const Owned = struct {
 
     /// Everything but the engine.
     fn free(own: *Owned) void {
+        if (own.draft) |d| d.deinit();
         own.fx.deinit();
         own.gpa.free(own.startup);
         own.gpa.destroy(own);
@@ -287,17 +447,40 @@ pub fn open(
     if (p.fit < o.streams and o.fixed) return steps.refuseAll(
         a,
         problem,
-        "--parallel {d} needs {d:.2} GiB at a {d}-token window and {d:.2} GiB is left: " ++
-            "serve --parallel {d}, or lower --context",
-        .{ o.streams, gibs(p.per * o.streams), p.window, gibs(p.room), p.fit },
+        "--parallel {d} does not fit at a {d}-token window ({s}): serve --parallel {d}, or lower --context",
+        .{ o.streams, p.window, p.why, p.fit },
     );
-    const streams = @min(p.fit, @max(o.streams, 1));
-    const own = lanesOf(gpa, dev, o, p, streams) catch |err| return steps.refuseAll(
+    const asked = @min(p.fit, @max(o.streams, 1));
+    // the drafter's taps come before the first slot (lanesOf times the windows on one): each slot's ring with it
+    const dir_d: ?[]const u8 = if (comptime @hasField(@TypeOf(o), "drafter")) o.drafter else null;
+    const d: ?*native_draft.Draft = if (dir_d) |x| native_draft.open(gpa, io, p.e, x, asked) catch |err| return steps.refuseAll(
+        a,
+        problem,
+        "the native HIP engine cannot load the drafter {s} over Flash Next ({s})",
+        .{ x, @errorName(err) },
+    ) else null;
+    var unowned = d;
+    errdefer if (unowned) |x| x.deinit();
+    // the drafter's weights, scratch, shared prompt ring and each slot's compact tap + drafter rings come out of room
+    const cap = capacity(p.window);
+    const per = if (d) |x| native_draft.streamBytes(p.e, cap, x) else p.per;
+    const fit = if (d) |x| blk: {
+        const room = (hip.admission.budget(gpa, io, p.e.ctx) catch |err| return steps.refuseAll(a, problem, "the native HIP engine cannot read the GPU's memory ({s})", .{@errorName(err)})).room(hip.usage(false).device);
+        break :blk @min(p.fit, native_draft.fitStreams(room, p.e, cap, x));
+    } else p.fit;
+    if (fit < o.streams and o.fixed) return steps.refuseAll(a, problem, "--parallel {d} with the drafter does not fit at a {d}-token window ({d:.2} GiB of VRAM a stream with its draft taps): serve --parallel {d}, drop --drafter, or lower --context", .{ o.streams, p.window, gibs(per), fit });
+    var p_fit = p;
+    p_fit.per = per;
+    const streams = @min(fit, asked);
+    const own = lanesOf(gpa, dev, o, p_fit, streams) catch |err| return steps.refuseAll(
         a,
         problem,
         "the native HIP engine cannot start Flash Next's lanes ({s})",
         .{@errorName(err)},
     );
+    if (d) |x| native_draft.price(x, own.fx.timed);
+    own.draft = d;
+    unowned = null;
     errdefer own.free();
     // rank 0 serves only once every follower is ready behind it
     _ = try steps.together(a, .{ 0, 0 }, .first, problem);
@@ -310,6 +493,8 @@ pub fn open(
         .deinit = Owned.release,
         .streams = streams,
         .startup = own.startup,
+        .offer = .{ .vision = serve.vision.offer(p.e.vision) },
+        .drafter = if (d) |x| x.drafter() else null,
     };
 }
 
@@ -372,4 +557,18 @@ test "admission: on two W7800s the 3-bit checkpoint takes the model's window and
     try std.testing.expect(three.fits);
     try std.testing.expect(!four.fits and four.most >= 65536);
     try std.testing.expect(four.weights > three.weights and four.host > three.host);
+    // tiered KV decouples context length from VRAM: 4-bit at 262144 fits on two W7800s with kv=host
+    var tp: hip.Policy = .{};
+    try tp.apply("kv=host");
+    const tiered = try admitWithPolicy(a, std.testing.allocator, &q4, idx, 2, 0, 262144, 43 * gib, tp, &problem);
+    try std.testing.expect(tiered.fits and tiered.most >= 262144);
+    // load-time resource admission refuses VRAM, host RAM, and NVMe overcommit
+    try std.testing.expectError(error.Refused, admitResources(a, &q4, 1, 450_000, .{}, 20 * gib, 30 * gib, 64 * gib, 200 * gib, 2, &problem));
+    try std.testing.expect(std.mem.indexOf(u8, problem, "VRAM") != null);
+    try std.testing.expectError(error.Refused, admitResources(a, &q4, 1, 450_000, tp, 19 * gib, 30 * gib, 10 * gib, 200 * gib, 2, &problem));
+    try std.testing.expect(std.mem.indexOf(u8, problem, "host RAM") != null);
+    var np: hip.Policy = .{};
+    try np.apply("kv=nvme,kv_host_mib=256");
+    try std.testing.expectError(error.Refused, admitResources(a, &q4, 1, 450_000, np, 19 * gib, 30 * gib, 19 * gib, 20 * gib, 3, &problem));
+    try std.testing.expect(std.mem.indexOf(u8, problem, "disk") != null);
 }

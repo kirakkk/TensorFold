@@ -1,3 +1,5 @@
+// Modified by kirakkk for the Windows HIP and HorizonKV port. See NOTICE.
+
 //! The model-free kernels' code objects, built by hipcc for -Dhip-arch and embedded, one a source group.
 const objects = @import("hip_kernels");
 
@@ -28,6 +30,14 @@ pub const Group = enum {
     inkling2_dense,
     inkling2_logits,
     inkling2_conv,
+    gdn_wy,
+    exl3_moe,
+    exl3_dense,
+    exl3_hc,
+    exl3_dense_fused,
+    exl3_w4a8,
+    exl3_w4a8_ptw1,
+    exl3_dense_fp8,
 };
 pub const group_count = @typeInfo(Group).@"enum".field_names.len;
 

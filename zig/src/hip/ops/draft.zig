@@ -1,3 +1,5 @@
+// Modified by kirakkk for the Windows HIP and HorizonKV port. See NOTICE.
+
 //! The DFlash2 drafter's ops between projections; its q, k heads go through `qkRope` into fp32 rows these read.
 
 const t = @import("types.zig");
@@ -8,6 +10,7 @@ const Tensor = t.Tensor;
 
 pub const head = launches.head;
 pub const most_rows = launches.most_rows;
+pub const dyn_conv_rms_max_d = launches.dyn_conv_rms_max_d;
 pub const Segment = launches.Segment;
 pub const Partials = launches.Partials;
 pub const Attention = launches.Attention;
@@ -48,6 +51,31 @@ pub fn maskRows(o: Ops, x: Tensor, out: Tensor, streams: usize, hidden: usize, b
     try half(x);
     if (out.kind != x.kind) return error.BadShape;
     try launches.maskRows(o.l, x.ptr, out.ptr, streams, hidden, block_rows, o.stream);
+}
+
+/// Fused absorb K RMSNorm+RoPE and ringPut(K, V) directly into a layer's rings.
+pub fn absorbKv(o: Ops, keys: Tensor, values: Tensor, k_norm: u64, pos: u64, k_ring: u64, v_ring: u64, rows: usize, kv_heads: usize, pos0: u64, ring_rows: usize, theta: f32, eps: f32) Error!void {
+    try half(keys);
+    if (values.kind != keys.kind) return error.BadShape;
+    try launches.absorbKv(o.l, keys.ptr, values.ptr, k_norm, pos, @backingInt(keys.kind), k_ring, v_ring, rows, kv_heads, pos0, ring_rows, theta, eps, o.stream);
+}
+
+/// Fused Q + K RMSNorm+RoPE into fp32 rows in one launch.
+pub fn qkRope(o: Ops, q: Tensor, k: Tensor, q_norm: u64, k_norm: u64, pos: u64, q32: u64, k32: u64, rows: usize, heads: usize, kv_heads: usize, theta: f32, eps: f32) Error!void {
+    try half(q);
+    if (k.kind != q.kind) return error.BadShape;
+    try launches.qkRope(o.l, q.ptr, k.ptr, q_norm, k_norm, pos, @backingInt(q.kind), q32, k32, rows, heads, kv_heads, theta, eps, o.stream);
+}
+
+/// Fused dynConv(+res) -> h_out + RMSNorm -> x_out (`skip_first` packs non-first rows of each block into x_out).
+pub fn dynConvRms(o: Ops, x: Tensor, dyn: Tensor, base: u64, res: ?Tensor, norm_w: u64, h_out: ?Tensor, x_out: Tensor, rows: usize, hidden: usize, group: usize, branch: usize, block_rows: usize, skip_first: bool, eps: f32) Error!void {
+    try half(x);
+    if (dyn.kind != x.kind or x_out.kind != x.kind) return error.BadShape;
+    if (res) |r| if (r.kind != x.kind) return error.BadShape;
+    if (h_out) |h| if (h.kind != x.kind) return error.BadShape;
+    const r = if (res) |v| v.ptr else 0;
+    const h = if (h_out) |v| v.ptr else 0;
+    try launches.dynConvRms(o.l, x.ptr, dyn.ptr, base, r, norm_w, h, x_out.ptr, @backingInt(x.kind), rows, hidden, group, branch, block_rows, skip_first, eps, o.stream);
 }
 
 /// out (rows, heads, 128) = q (fp32) over each row's ring window and block (kb fp32, vb); `mask` bits: block rows seen.

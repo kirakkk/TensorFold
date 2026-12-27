@@ -6,3 +6,46 @@ TensorFold is licensed under the Apache License, Version 2.0 (LICENSE) from 0.6.
 Releases up to 0.5.0 were MIT-licensed, and code written before 0.6.0 keeps its
 MIT notice in LICENSES/MIT.txt. Third-party code and its licenses are listed in
 THIRD_PARTY_NOTICES.md.
+
+Windows HIP and HorizonKV modifications
+---------------------------------------
+
+This distribution is based on Ash Hart's TensorFold
+(https://github.com/ashhart/TensorFold), Apache License 2.0.
+Modified by kirakkk. The changes include Windows 11 HIP SDK support,
+gfx1201 kernel builds and HorizonKV offload, Win32 OVERLAPPED I/O with
+IOCP and FILE_FLAG_NO_BUFFERING, linear DFlash2 verification, device-position
+HIP graph replay and support for a 1,048,576-token Flash Next window.
+
+The R9700 baseline adapts Jay Leaton's 18 HIP engine patches, 0001–0018,
+from https://github.com/jayleaton/qwen4-35b-a3b-tensorfold
+revision 09ad58c8ed8d79bdac98261b3f67f19c7f8245de.
+The patches retain TensorFold's Apache-2.0 terms and third-party notices.
+Jay Leaton's own recipe documentation, tools and scripts have a separate
+MIT license, copyright (c) 2026 Jay Leaton.
+
+The sparse KV retrieval policy and on-disk layout follow Ash Hart's
+HorizonKV, https://github.com/ashhart/HKV
+revision 2cef2c7a1019070f5b498ab75566572eb8b85f57, under the following license.
+
+MIT License
+
+Copyright (c) 2026 Ash Hart
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.

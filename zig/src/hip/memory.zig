@@ -1,3 +1,5 @@
+// Modified by kirakkk for the Windows HIP and HorizonKV port. See NOTICE.
+
 //! Owned HIP device bytes; sync copies/fills check ranges and use the null stream: sync before mixing streams.
 const abi = @import("abi.zig");
 const runtime = @import("runtime.zig");
@@ -202,6 +204,32 @@ pub const HostBuffer = struct {
     }
 };
 
+/// Existing host memory pinned and mapped into the device address space via `hipHostRegister` (zero-copy over PCIe).
+pub const HostPin = struct {
+    r: *const runtime.Runtime,
+    ptr: *anyopaque,
+    len: usize,
+    dev: u64,
+
+    /// Pins `bytes` for zero-copy GPU reads (`flags` e.g. `abi.host_register_mapped | abi.host_register_read_only`).
+    pub fn register(r: *const runtime.Runtime, bytes: []const u8, flags: c_uint) runtime.Error!HostPin {
+        if (bytes.len == 0) return error.Invalid;
+        const p: *anyopaque = @ptrCast(@constCast(bytes.ptr));
+        try runtime.check(r.api.hipHostRegister(p, bytes.len, flags));
+        errdefer _ = r.api.hipHostUnregister(p);
+        var dp: abi.DevicePtr = null;
+        try runtime.check(r.api.hipHostGetDevicePointer(&dp, p, 0));
+        if (dp == null) return error.Invalid;
+        return .{ .r = r, .ptr = p, .len = bytes.len, .dev = @intFromPtr(dp.?) };
+    }
+
+    /// Unregisters the host span; all streams reading it must have completed before release.
+    pub fn unregister(self: *HostPin) void {
+        _ = self.r.api.hipHostUnregister(self.ptr);
+        self.* = undefined;
+    }
+};
+
 test "fills synchronize only the synchronous path and propagate errors" {
     const Mock = struct {
         var calls: u32 = 0;
@@ -349,4 +377,43 @@ test "usage counts held bytes and the device peak" {
     count(true, 0, 40);
     count(false, 0, 7);
     try std.testing.expectEqual(before.device, usage(true).peak);
+}
+
+test "HostPin registers, maps to a device address, unregisters on failure, and releases" {
+    const Mock = struct {
+        var reg_calls: u32 = 0;
+        var unreg_calls: u32 = 0;
+        var fail_dev: bool = false;
+        fn reg(_: ?*anyopaque, _: usize, _: c_uint) callconv(.c) abi.Result {
+            reg_calls += 1;
+            return 0;
+        }
+        fn unreg(_: ?*anyopaque) callconv(.c) abi.Result {
+            unreg_calls += 1;
+            return 0;
+        }
+        fn devPtr(out: *abi.DevicePtr, host: ?*anyopaque, _: c_uint) callconv(.c) abi.Result {
+            if (fail_dev) return 1;
+            out.* = host;
+            return 0;
+        }
+    };
+    var r: runtime.Runtime = undefined;
+    r.api.hipHostRegister = Mock.reg;
+    r.api.hipHostUnregister = Mock.unreg;
+    r.api.hipHostGetDevicePointer = Mock.devPtr;
+    var buf = [_]u8{ 1, 2, 3, 4 };
+    try std.testing.expectError(error.Invalid, HostPin.register(&r, &.{}, abi.host_register_mapped));
+    Mock.reg_calls = 0;
+    Mock.unreg_calls = 0;
+    Mock.fail_dev = true;
+    try std.testing.expectError(error.HipFailed, HostPin.register(&r, &buf, abi.host_register_mapped));
+    try std.testing.expectEqual(@as(u32, 1), Mock.reg_calls);
+    try std.testing.expectEqual(@as(u32, 1), Mock.unreg_calls);
+    Mock.fail_dev = false;
+    var pin = try HostPin.register(&r, &buf, abi.host_register_mapped | abi.host_register_read_only);
+    try std.testing.expectEqual(@intFromPtr(&buf), pin.dev);
+    pin.unregister();
+    try std.testing.expectEqual(@as(u32, 2), Mock.reg_calls);
+    try std.testing.expectEqual(@as(u32, 2), Mock.unreg_calls);
 }

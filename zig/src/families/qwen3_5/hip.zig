@@ -1,3 +1,5 @@
+// Modified by kirakkk for the Windows HIP and HorizonKV port. See NOTICE.
+
 //! Qwen3.5 / Qwen3.6 text checkpoints for the native HIP engine: configuration, host index and upload.
 
 pub const config = @import("weights/config.zig");
@@ -34,6 +36,8 @@ pub const draft_config = @import("backend/hip/draft/config.zig");
 pub const draft_weights = @import("backend/hip/draft/weights.zig");
 /// The DFlash2 drafter behind core/lanes/drafter.zig, on the HIP target's tap ring.
 pub const draft = @import("backend/hip/draft/draft.zig");
+/// The HIP engine as the drafter's target.
+pub const draft_target = @import("backend/hip/engine/draft_target.zig");
 /// The tokenizer, for the drafter check's prompts.
 pub const tokenizer = @import("core").tokenizer;
 /// The registry entries of the native server: the dense and the sparse checkpoints.

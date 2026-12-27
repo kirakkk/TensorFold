@@ -1,11 +1,22 @@
+// Modified by kirakkk for the Windows HIP and HorizonKV port. See NOTICE.
+
 //! Flash Next's forward on a HIP rank: a stream's rows through every layer, a window's each with a serial step's bits.
 const std = @import("std");
 const hip = @import("hip");
 const model = @import("model.zig");
 const cache = @import("cache.zig");
 const tables = @import("tables.zig");
+const ple_pin = @import("ple_pin.zig");
+const ple_pipe = @import("ple_pipe.zig");
+const ple_layer = @import("ple_layer.zig");
+const ple = ple_layer.ple;
+const pleKv = ple_layer.pleKv;
 const mixers = @import("mixers.zig");
+const decode_m5 = @import("decode_m5.zig");
+const exl3_path = @import("exl3_fused_path.zig");
+const taps_mod = @import("taps.zig");
 const ngram = @import("ngram.zig");
+const media_mod = @import("media.zig");
 
 const Ops = hip.ops.Ops;
 const Tensor = hip.ops.Tensor;
@@ -19,6 +30,10 @@ pub const Host = struct {
     /// Bytes of `staging` this forward used: the stream is synchronized before a forward starts again.
     used: usize = 0,
     tables: *tables.Tables,
+    /// Zero-copy host-pinned Q8_0 n-gram table (when active, GPU hashes + gathers over PCIe with no PlePipe).
+    ple_pin: ?*ple_pin.Pin = null,
+    /// Double-buffered async PLE gather + copy pipeline for prompt prefill (null when `ple_pin` is active or dry-run).
+    ple_pipe: ?*ple_pipe.Pipe = null,
 
     /// `bytes` copied through the staging into fresh arena memory, queued on the stream.
     pub fn put(h: *Host, o: Ops, bytes: []const u8) !u64 {
@@ -50,84 +65,45 @@ pub fn at(t: Tensor, n: usize) Tensor {
 /// One call's rows: their tokens, the position of the first, and whether they are a window (else a prompt's).
 pub const Call = struct { tokens: []const u32, pos: usize, window: bool, marks: []const Mark = &.{} };
 
-/// One stream's rows in a forward: its caches, its tokens and the position of its first row.
-pub const Seg = struct { c: *cache.Caches, tokens: []const u32, pos: usize, marks: []const Mark = &.{} };
+/// One stream's rows in a forward: its caches, tokens, first row position, prompt-cache marks, and optional image view.
+pub const Seg = struct {
+    c: *cache.Caches,
+    tokens: []const u32,
+    pos: usize,
+    marks: []const Mark = &.{},
+    media: ?media_mod.MediaView = null,
+};
 
 /// A kept row inside a prompt chunk (a multiple of 64): its linear and n-gram state to `side`, as a chunk ending there.
 pub const Mark = struct { row: usize, side: u64 };
 
-/// The final mixer's rows (rows, hidden) for the head, and the residual streams (rows, wide) before it.
-pub const Out = struct { mixed: Tensor, streams: Tensor };
+/// The next prompt chunk's metadata so PlePipe starts gathering it right after layer 1 of the current chunk.
+pub const Prefetch = struct { stream_id: u32, pos: usize, history: [ngram.context]i64, tokens: []const u32 };
 
-/// A hyper-connection's read of the normed streams `x`: the block input, and the inject gates when `inject` is set.
-pub fn hcPre(o: Ops, m: *const model.Model, hc: model.Hc, x: Tensor, rows: usize, inject: ?Tensor) !Tensor {
-    const d = m.dims;
-    const z = try o.project(x, hc.down, rows, true);
-    const act = try take(o, m.act, rows * d.low);
-    const kind = @backingInt(m.act);
-    try o.l.fn_hc_gates(
-        @ptrFromInt(z.ptr),
-        @ptrFromInt(act.ptr),
-        if (inject) |i| @ptrFromInt(i.ptr) else null,
-        kind,
-        @intCast(rows),
-        @intCast(d.low),
-        @intCast(d.streams),
-        o.stream,
-    );
-    const g = try o.project(act, hc.up, rows, true);
-    const mixed = try take(o, m.act, rows * d.hidden);
-    try o.l.fn_hc_mix(
-        @ptrFromInt(g.ptr),
-        @ptrFromInt(x.ptr),
-        @ptrFromInt(mixed.ptr),
-        kind,
-        @intCast(rows),
-        @intCast(d.streams),
-        @intCast(d.hidden),
-        o.stream,
-    );
-    return mixed;
-}
+/// The final mixer's rows (rows, hidden) for the head, and the residual streams (planar or [rows, wide]) before it.
+pub const Out = struct {
+    mixed: Tensor,
+    streams: Tensor,
+    layout: hip.ops.exl3.HcLayout = .{},
 
-/// A block's output into the streams, then their norm: a tp rank's fp32 share is gathered and summed in the kernel.
-pub fn hcBranch(o: Ops, m: *const model.Model, h: Tensor, branch: Tensor, inject: Tensor, x: Tensor, scale: u64, rows: usize) !void {
-    if (branch.kind != .f32) return hcNorm(o, m, h, branch, inject, x, scale, rows);
-    const d = m.dims;
-    const c = m.tp.?;
-    const n = rows * d.hidden;
-    const parts = try o.arena.of(f32, c.world * n);
-    try c.allGather(branch.ptr, parts, n, .f32, o.stream);
-    try o.l.fn_hc_norm_shares(@ptrFromInt(h.ptr), @ptrFromInt(parts), @ptrFromInt(inject.ptr), @ptrFromInt(h.ptr), @ptrFromInt(x.ptr), @ptrFromInt(scale), @backingInt(m.act), @intCast(rows), @intCast(d.streams), @intCast(d.hidden), d.eps, @intCast(c.world), @intCast(n), o.stream);
-}
+    /// Copies one row's streams into contiguous `[S, H]` device buffer `dst`.
+    pub fn copyRow(self: Out, dims: model.Dims, dst: hip.DeviceBuffer, row: usize, s: hip.abi.Stream) !void {
+        const es = self.streams.kind.size();
+        const hb = dims.hidden * es;
+        if (!self.layout.isPlanar()) {
+            return hip.raw.copy(dst, 0, self.streams.ptr + row * dims.wide() * es, dims.wide() * es, s);
+        }
+        for (0..dims.streams) |st| {
+            const src = self.streams.ptr + (st * self.layout.stream_stride + row * self.layout.row_stride) * es;
+            try hip.raw.copy(dst, st * hb, src, hb, s);
+        }
+    }
+};
 
-/// h += round(branch * inject) per stream when a branch is given, then x = the streams normed with `scale`.
-pub fn hcNorm(
-    o: Ops,
-    m: *const model.Model,
-    h: Tensor,
-    branch: ?Tensor,
-    inject: ?Tensor,
-    x: Tensor,
-    scale: u64,
-    rows: usize,
-) !void {
-    const d = m.dims;
-    try o.l.fn_hc_norm(
-        @ptrFromInt(h.ptr),
-        if (branch) |b| @ptrFromInt(b.ptr) else null,
-        if (inject) |i| @ptrFromInt(i.ptr) else null,
-        if (branch != null) @ptrFromInt(h.ptr) else null,
-        @ptrFromInt(x.ptr),
-        @ptrFromInt(scale),
-        @backingInt(m.act),
-        @intCast(rows),
-        @intCast(d.streams),
-        @intCast(d.hidden),
-        d.eps,
-        o.stream,
-    );
-}
+const hc = @import("hc.zig");
+pub const hcPre = hc.hcPre;
+pub const hcBranch = hc.hcBranch;
+pub const hcNorm = hc.hcNorm;
 
 /// A forward's host inputs, laid out in one span of the staging (byte offsets into it) and sent up in one copy.
 pub const Staged = struct {
@@ -141,8 +117,18 @@ pub const Staged = struct {
     words: usize = 0,
     scales: usize = 0,
     biases: usize = 0,
+    tokens: usize = 0,
+    ngram_meta: usize = 0,
     /// Blocks a window's scores walk: all its caches can hold, so the launch is the same at any position.
     bound: usize = 0,
+    /// Each row's tap ring (u64s; none staged without taps).
+    rings: usize = 0,
+    /// Per-QSA-layer batched FnSparseSlot descriptors for multi-stream single-token windows.
+    sparse_slots: usize = 0,
+    sparse_slot_stride: usize = 0,
+    /// Per-stream PLE tail pointers for single-token multi-stream windows.
+    ple_tails: usize = 0,
+    ple_tail_count: usize = 0,
 };
 
 /// The staged inputs on the device: token ids (one a stream), positions, ends, complete blocks, n-gram rows.
@@ -155,7 +141,13 @@ pub const Inputs = struct {
     words: u64,
     scales: u64,
     biases: u64,
+    tokens: u64 = 0,
+    ngram_meta: u64 = 0,
     bound: usize,
+    rings: u64,
+    sparse_slots: u64 = 0,
+    sparse_slot_stride: usize = 0,
+    ple_tails: u64 = 0,
 };
 
 /// Every host input of a forward of `segs` written into the staging, n-gram rows hashed and gathered: no launch.
@@ -165,8 +157,31 @@ pub fn stage(m: *const model.Model, host: *Host, segs: []const Seg, window: bool
     if (d.ple_dim / t.rows.dims != ngram.heads) return error.UnsupportedNgramHeads;
     var rows: usize = 0;
     for (segs) |g| rows += g.tokens.len;
-    const n16 = rows * ngram.heads;
-    var s: Staged = .{ .from = std.mem.alignForward(usize, host.used, 16) };
+    const pinned = host.ple_pin != null;
+    const n16 = if (pinned) 0 else rows * ngram.heads;
+    var n_qsa: usize = 0;
+    var batch_qsa = window and segs.len > 1 and rows == segs.len and m.kv_tier == .device;
+    if (batch_qsa) {
+        for (segs) |g| if (g.tokens.len != 1 or g.c.tier != null or g.c.layout.tiered) {
+            batch_qsa = false;
+            break;
+        };
+        if (batch_qsa) for (m.layers) |l| if (l.mixer == .sparse) {
+            n_qsa += 1;
+        };
+        if (n_qsa == 0) batch_qsa = false;
+    }
+    var batch_ple = window and segs.len > 1 and rows == segs.len and m.act == .bf16 and (d.wide() & 7) == 0 and d.ple_taps > 0 and d.ngram > 0;
+    if (batch_ple) for (segs) |g| if (g.tokens.len != 1 or (g.c.tail() & 15) != 0) {
+        batch_ple = false;
+        break;
+    };
+    const Slot = hip.launches.flashnext.FnSparseSlot;
+    var s: Staged = .{
+        .from = std.mem.alignForward(usize, host.used, 16),
+        .sparse_slot_stride = if (batch_qsa) segs.len else 0,
+        .ple_tail_count = if (batch_ple) segs.len else 0,
+    };
     var used: usize = 0;
     inline for (.{
         .{ "ids", rows * d.streams * 4 },
@@ -176,7 +191,12 @@ pub fn stage(m: *const model.Model, host: *Host, segs: []const Seg, window: bool
         .{ "local", n16 * 4 },
         .{ "words", n16 * t.wordBytes() },
         .{ "scales", n16 * t.tableBytes() },
-        .{ "biases", n16 * t.tableBytes() },
+        .{ "biases", n16 * t.biasBytes() },
+        .{ "rings", if (m.taps.n > 0) rows * 8 else 0 },
+        .{ "tokens", if (pinned) rows * 4 else 0 },
+        .{ "ngram_meta", if (pinned) segs.len * ple_pin.meta_bytes else 0 },
+        .{ "sparse_slots", if (batch_qsa) n_qsa * segs.len * @sizeOf(Slot) else 0 },
+        .{ "ple_tails", if (batch_ple) segs.len * 8 else 0 },
     }) |f| {
         @field(s, f[0]) = used;
         used = std.mem.alignForward(usize, used + f[1], 16);
@@ -193,33 +213,110 @@ pub fn stage(m: *const model.Model, host: *Host, segs: []const Seg, window: bool
     const pos = ints(span, s.pos, rows);
     const ends = ints(span, s.ends, rows);
     const complete = ints(span, s.complete, rows);
-    for (ints(span, s.local, n16), 0..) |*x, i| x.* = @intCast(i);
-    const hashed = try host.gpa.alloc([ngram.heads]u32, rows);
-    defer host.gpa.free(hashed);
+    if (taps_mod.capturePass(&m.taps, segs.len, rows, window)) taps_mod.stageRings(@as([*]u64, @ptrCast(@alignCast(span[s.rings..].ptr)))[0..rows], segs, if (!window) m.taps.prompt_ring else 0, m.taps.rowBytes(d.hidden));
+    if (!pinned) for (ints(span, s.local, n16), 0..) |*x, i| {
+        x.* = @intCast(i);
+    };
+    var hashed_stack: [max_segs * cache.max_window][ngram.heads]u32 = undefined;
+    const hashed_heap = if (!pinned and rows > hashed_stack.len) try host.gpa.alloc([ngram.heads]u32, rows) else null;
+    defer if (hashed_heap) |h| host.gpa.free(h);
+    const hashed: [][ngram.heads]u32 = if (pinned) &.{} else if (hashed_heap) |h| h else hashed_stack[0..rows];
+    const tok_flat: []i32 = if (pinned) ints(span, s.tokens, rows) else &.{};
+    const meta_all: []i64 = if (pinned)
+        @as([*]i64, @ptrCast(@alignCast(span[s.ngram_meta..].ptr)))[0 .. segs.len * ple_pin.meta_words]
+    else
+        &.{};
     var row: usize = 0;
-    for (segs) |g| {
+    for (segs, 0..) |g, si| {
         const n = g.tokens.len;
         for (g.tokens, 0..) |tok, r| {
             if (tok >= d.vocab) return error.InvalidToken; // embed reads the table at id unchecked
+            for (0..d.streams) |k| ids[(row + r) * d.streams + k] = @intCast(tok);
+            if (pinned) tok_flat[row + r] = @intCast(tok);
+            pos[row + r] = @intCast(g.pos + r);
+            ends[row + r] = @intCast(g.pos + r + 1);
+            complete[row + r] = @intCast((g.pos + r + 1) / d.index_ratio);
+        }
+        if (pinned)
+            ple_pin.Pin.writeMeta(meta_all[si * ple_pin.meta_words ..][0..ple_pin.meta_words], &t.hasher, g.c.history)
+        else
+            t.hasher.ids(g.c.history, g.tokens, hashed[row..][0..n]);
+        row += n;
+    }
+    if (!pinned) {
+        const flat: []const u32 = @as([*]const u32, @ptrCast(hashed.ptr))[0..n16];
+        try t.gather(
+            flat,
+            span[s.words..][0 .. n16 * t.wordBytes()],
+            span[s.scales..][0 .. n16 * t.tableBytes()],
+            span[s.biases..][0 .. n16 * t.biasBytes()],
+        );
+    }
+    if (batch_qsa) {
+        const dst_slots = @as([*]Slot, @ptrCast(@alignCast(span[s.sparse_slots..].ptr)))[0 .. n_qsa * segs.len];
+        var qi: usize = 0;
+        for (m.layers, 0..) |l, li| {
+            if (l.mixer != .sparse) continue;
+            for (segs, 0..) |g, si| {
+                const kv = g.c.sparse(li);
+                dst_slots[qi * segs.len + si] = .{ .kv_k = kv.k, .kv_v = kv.v, .raw = kv.raw, .pooled = kv.pooled, .cap = @intCast(g.c.layout.cap), .raw_cap = @intCast(g.c.layout.raw_cap) };
+            }
+            qi += 1;
+        }
+    }
+    if (batch_ple) {
+        const dst_tails = @as([*]u64, @ptrCast(@alignCast(span[s.ple_tails..].ptr)))[0..segs.len];
+        for (segs, 0..) |g, si| dst_tails[si] = g.c.tail();
+    }
+    // a window's scores walk every block its caches hold: the launch is the same at any position
+    if (window) for (segs) |g| {
+        s.bound = @max(s.bound, g.c.layout.cap / d.index_ratio);
+    };
+    host.used = s.from + used;
+    return s;
+}
+
+/// Lightweight host inputs (`ids`, `pos`, `ends`, `complete`) for async PLE prefill; n-gram rows go through PlePipe.
+pub fn stageMeta(m: *const model.Model, host: *Host, segs: []const Seg) !Staged {
+    const d = m.dims;
+    var rows: usize = 0;
+    for (segs) |g| rows += g.tokens.len;
+    var s: Staged = .{ .from = std.mem.alignForward(usize, host.used, 16) };
+    var used: usize = 0;
+    inline for (.{
+        .{ "ids", rows * d.streams * 4 },
+        .{ "pos", rows * 4 },
+        .{ "ends", rows * 4 },
+        .{ "complete", rows * 4 },
+        .{ "rings", if (m.taps.n > 0) rows * 8 else 0 },
+    }) |f| {
+        @field(s, f[0]) = used;
+        used = std.mem.alignForward(usize, used + f[1], 16);
+    }
+    s.len = used;
+    if (s.from + used > host.staging.bytes.len) return error.StagingTooSmall;
+    const span = host.staging.bytes[s.from..][0..used];
+    const ints = struct {
+        fn of(b: []u8, off: usize, n: usize) []i32 {
+            return @as([*]i32, @ptrCast(@alignCast(b[off..].ptr)))[0..n];
+        }
+    }.of;
+    const ids = ints(span, s.ids, rows * d.streams);
+    const pos = ints(span, s.pos, rows);
+    const ends = ints(span, s.ends, rows);
+    const complete = ints(span, s.complete, rows);
+    if (m.taps.n > 0 and taps_mod.capturePrompt(&m.taps, segs.len, rows)) taps_mod.stageRings(@as([*]u64, @ptrCast(@alignCast(span[s.rings..].ptr)))[0..rows], segs, m.taps.prompt_ring, m.taps.rowBytes(d.hidden));
+    var row: usize = 0;
+    for (segs) |g| {
+        for (g.tokens, 0..) |tok, r| {
+            if (tok >= d.vocab) return error.InvalidToken;
             for (0..d.streams) |k| ids[(row + r) * d.streams + k] = @intCast(tok);
             pos[row + r] = @intCast(g.pos + r);
             ends[row + r] = @intCast(g.pos + r + 1);
             complete[row + r] = @intCast((g.pos + r + 1) / d.index_ratio);
         }
-        t.hasher.ids(g.c.history, g.tokens, hashed[row..][0..n]);
-        row += n;
+        row += g.tokens.len;
     }
-    const flat: []const u32 = @as([*]const u32, @ptrCast(hashed.ptr))[0..n16];
-    try t.gather(
-        flat,
-        span[s.words..][0 .. n16 * t.wordBytes()],
-        span[s.scales..][0 .. n16 * t.tableBytes()],
-        span[s.biases..][0 .. n16 * t.tableBytes()],
-    );
-    // a window's scores walk every block its caches hold: the launch is the same at any position
-    if (window) for (segs) |g| {
-        s.bound = @max(s.bound, g.c.layout.cap / d.index_ratio);
-    };
     host.used = s.from + used;
     return s;
 }
@@ -242,140 +339,198 @@ pub fn send(o: Ops, host: *Host, s: Staged) !Inputs {
         .words = dst + s.words,
         .scales = dst + s.scales,
         .biases = dst + s.biases,
+        .tokens = dst + s.tokens,
+        .ngram_meta = dst + s.ngram_meta,
         .bound = s.bound,
+        .rings = dst + s.rings,
+        .sparse_slots = if (s.sparse_slot_stride > 0) dst + s.sparse_slots else 0,
+        .sparse_slot_stride = s.sparse_slot_stride,
+        .ple_tails = if (s.ple_tail_count > 0) dst + s.ple_tails else 0,
     };
 }
 
-/// The n-gram layer over a segment's rows (from the forward's row `row0`): h += gated + silu(conv) over `cin`.
-fn ple(
-    o: Ops,
-    m: *const model.Model,
-    host: *Host,
-    c: *cache.Caches,
-    h: Tensor,
-    call: Call,
-    cin: u64,
-    in: Inputs,
-    row0: usize,
-) !void {
-    const d = m.dims;
-    const rows = call.tokens.len;
-    const t = host.tables;
-    const mark = o.arena.mark();
-    defer o.arena.release(mark);
-    const emb = try take(o, m.act, rows * d.ple_dim);
-    const first = row0 * ngram.heads;
-    try o.l.tf_embed_rows(
-        @ptrFromInt(in.words + first * t.wordBytes()),
-        @ptrFromInt(in.scales + first * t.tableBytes()),
-        @ptrFromInt(in.biases + first * t.tableBytes()),
-        @backingInt(Kind.bf16),
-        @ptrFromInt(in.local),
-        @intCast(rows * ngram.heads),
-        t.rows.bits,
-        @intCast(t.rows.group),
-        @intCast(t.rows.dims),
-        @ptrFromInt(emb.ptr),
-        @backingInt(m.act),
-        o.stream,
-    );
-    const kv = try o.project(emb, m.ple.kv, rows, false);
-    const gated = try take(o, m.act, rows * d.wide());
-    const tail = c.layout.tail_rows * d.wide() * m.act.size();
-    try hip.raw.copy(.{ .r = host.d, .ptr = @ptrFromInt(cin), .len = tail }, 0, c.tail(), tail, o.stream);
-    const kind = @backingInt(m.act);
-    try o.l.fn_ple_gate(
-        @ptrFromInt(kv.ptr),
-        @ptrFromInt(h.ptr),
-        @ptrFromInt(m.ple.key_scale),
-        @ptrFromInt(m.ple.query_scale),
-        @ptrFromInt(m.ple.conv_scale),
-        @ptrFromInt(gated.ptr),
-        @ptrFromInt(cin + tail),
-        kind,
-        @intCast(rows),
-        @intCast(d.streams),
-        @intCast(d.hidden),
-        d.eps,
-        o.stream,
-    );
-    try o.l.fn_ple_conv(
-        @ptrFromInt(cin),
-        @ptrFromInt(m.ple.conv),
-        @ptrFromInt(gated.ptr),
-        @ptrFromInt(h.ptr),
-        @ptrFromInt(h.ptr),
-        kind,
-        @intCast(rows),
-        @intCast(d.wide()),
-        @intCast(d.ple_taps),
-        @intCast(d.ngram),
-        o.stream,
-    );
-    // a prompt's rows are kept: the tail moves on now; a window's waits for its keep
-    if (!call.window) {
-        try hip.raw.copy(
-            .{ .r = host.d, .ptr = @ptrFromInt(c.tail()), .len = tail },
-            0,
-            cin + rows * d.wide() * m.act.size(),
-            tail,
-            o.stream,
-        );
-        for (call.marks) |mk| try hip.raw.copy(
-            .{ .r = host.d, .ptr = @ptrFromInt(c.sideTail(mk.side)), .len = tail },
-            0,
-            cin + mk.row * d.wide() * m.act.size(),
-            tail,
-            o.stream,
-        );
-        c.history = ngram.after(c.history, call.tokens);
-    }
-}
+/// Which final mixer rows `runWithPrefetch` computes: all rows, only the last row (final prefill chunk), or none.
+pub const MixMode = enum { all, last_row, none };
 
 /// Every segment's rows through every layer: one stream's prompt chunk, or several streams' windows together.
 pub fn run(ops: Ops, m: *const model.Model, host: *Host, segs: []const Seg, window: bool, staged: Staged) !Out {
+    return runWithPrefetch(ops, m, host, segs, window, staged, null, .all);
+}
+
+/// `run`, overlapping host n-gram gather + H2D upload with embed/layer 0 and prefetching `next` right after layer 1.
+pub fn runWithPrefetch(
+    ops: Ops,
+    m: *const model.Model,
+    host: *Host,
+    segs: []const Seg,
+    window: bool,
+    staged: Staged,
+    next_chunk: ?Prefetch,
+    mix_mode: MixMode,
+) !Out {
     var o = ops;
     o.prefill = !window;
     o.window = window;
     const d = m.dims;
     var rows: usize = 0;
     for (segs) |g| rows += g.tokens.len;
+    const async_ple = !window and o.stream != hip.counting and host.ple_pin == null and host.ple_pipe != null and segs.len == 1;
+    if (async_ple) {
+        const g = segs[0];
+        try host.ple_pipe.?.prefetch(g.c.id, g.pos, g.c.history, g.tokens);
+    }
     const in = try send(o, host, staged);
     const dev_ids = in.ids;
     const dev_pos = in.pos;
-    const h = try take(o, m.act, rows * d.wide());
-    const x = try take(o, m.act, rows * d.wide());
-    try o.embedRows(m.embed, dev_ids, rows * d.streams, h);
-    var cins: [max_segs]u64 = undefined;
-    if (segs.len > max_segs) return error.TooManyStreams;
-    for (segs, cins[0..segs.len]) |g, *cin| cin.* = if (window)
-        g.c.cin.base()
-    else
-        try o.arena.take((g.c.layout.tail_rows + g.tokens.len) * d.wide() * m.act.size());
-    // a window's words go up inside the round: a graph holds the copy, so every replay sends this round's own
-    if (window) if (m.gdn) |s| for (segs) |g| {
-        const p = s.planFor(g.c.id) orelse return error.CachesNotPlanned;
-        try p.send(o.stream);
+    var has_media = false;
+    for (segs) |g| if (g.media != null) {
+        has_media = true;
     };
-    for (m.layers, 0..) |layer, i| {
-        const mark = o.arena.mark();
-        defer o.arena.release(mark);
-        if (i == m.ple.layer) {
-            var off: usize = 0;
-            for (segs, cins[0..segs.len]) |g, cin| {
-                try ple(
-                    o,
-                    m,
-                    host,
-                    g.c,
-                    at(h, off * d.wide()),
-                    .{ .tokens = g.tokens, .pos = g.pos, .window = window, .marks = g.marks },
-                    cin,
-                    in,
-                    off,
-                );
-                off += g.tokens.len;
+    const use_exl3_fused = exl3_path.eligible(o, m, rows);
+    const hl = if (use_exl3_fused) exl3_path.planarLayout(m, rows, has_media) else hip.ops.exl3.HcLayout{};
+    const h = try take(o, m.act, if (hl.isPlanar()) d.streams * hl.stream_stride else rows * d.wide());
+    const x: Tensor = if (use_exl3_fused) .{ .ptr = 0, .kind = m.act } else try take(o, m.act, rows * d.wide());
+    var hf = try hc.FuseState.init(o, m, h, x, rows, !use_exl3_fused and hc.canFuseNorm(o, m, rows));
+    const part_sq: u64 = if (use_exl3_fused) try o.arena.of(f32, rows * d.streams * (d.hidden / 128)) else 0;
+    if (hl.isPlanar()) {
+        try hip.launches.exl3_fused.hc_pre.embedSq(o.l, exl3_path.planarEmbed(m).?, dev_ids, h.ptr, part_sq, rows, d.streams, d.hidden, hl, o.stream);
+    } else {
+        try o.embedRowsCopies(m.embed, dev_ids, rows, d.streams, d.streams, h);
+    }
+    if (o.stream != hip.counting) {
+        const cs: hip.Stream = .{ .r = host.d, .handle = o.stream };
+        var off: usize = 0;
+        for (segs) |g| {
+            if (g.media) |mv| try mv.inject(cs, at(h, off * d.wide()).ptr, g.pos, g.tokens.len, d.streams);
+            off += g.tokens.len;
+        }
+    }
+    if (segs.len > max_segs) return error.TooManyStreams;
+    // a window's words go up inside the round: a graph holds the copy, so every replay sends this round's own
+    if (window) {
+        const gdn_mod = @import("gdn_replay.zig");
+        if (m.anchor) |st| {
+            if (st.active) {
+                try st.send(o.stream);
+            } else if (gdn_mod.allSingle(segs) and st.round.ready == segs.len) {
+                try st.round.send(o.stream);
             }
+        } else if (m.gdn) |s| {
+            if (gdn_mod.allSingle(segs) and s.round.ready == segs.len) {
+                try s.round.send(o.stream);
+            } else {
+                for (segs) |g| {
+                    const p = s.planFor(g.c.id) orelse return error.CachesNotPlanned;
+                    try p.send(o.stream);
+                }
+            }
+        }
+    }
+    for (segs) |g| if (g.c.tier) |t| {
+        t.in_window = window;
+    };
+    var ple_pf = try decode_m5.PlePrefetch.start(o, m, host, in, segs, rows, window, async_ple);
+    const cap_taps = taps_mod.capturePass(&m.taps, segs.len, rows, window);
+    var qsa_idx: usize = 0;
+    for (m.layers, 0..) |layer, i| {
+        const qsa_slots: u64 = if (layer.mixer == .sparse and in.sparse_slots != 0) blk: {
+            const p = in.sparse_slots + qsa_idx * in.sparse_slot_stride * @sizeOf(hip.launches.flashnext.FnSparseSlot);
+            qsa_idx += 1;
+            break :blk p;
+        } else 0;
+        const mark = if (hf.on) @as(usize, 0) else o.arena.mark();
+        defer if (!hf.on) o.arena.release(mark);
+        // Hide QSA 0's NVMe reads behind layers 0..2; later QSA layers chain prefetch inside `fillMisses(sl - 1)`.
+        if (i == 0 and m.kv_tier == .nvme and window and o.stream != hip.counting and layer.mixer == .linear) {
+            for (1..m.layers.len) |j| {
+                if (m.layers[j].mixer != .sparse) continue;
+                for (segs) |g| if (g.c.tier) |t| {
+                    const sl = g.c.slot[j];
+                    if (hip.vote.active_recorder) |rec| {
+                        try rec.cutHost(.{ .call = @import("../kv_tier_store.zig").StreamTier.prefetchCutFn, .ctx = &t.cuts[sl] });
+                    } else {
+                        try t.startPrefetch(sl);
+                    }
+                };
+                break;
+            }
+        }
+        if (i == m.ple.layer) {
+            const ple_mark = o.arena.mark();
+            defer o.arena.release(ple_mark);
+            if (async_ple) {
+                const g = segs[0];
+                const cs: hip.Stream = .{ .r = host.d, .handle = o.stream };
+                const view = try host.ple_pipe.?.acquire(g.c.id, g.pos, g.c.history, g.tokens, cs);
+                var ple_in = in;
+                ple_in.local = view.local;
+                ple_in.words = view.words;
+                ple_in.scales = view.scales;
+                ple_in.biases = view.biases;
+                const kv = try pleKv(o, m, host, ple_in, segs[0..1], 0, g.tokens.len);
+                const cin = try o.arena.take((g.c.layout.tail_rows + g.tokens.len) * d.wide() * m.act.size());
+                try ple(o, m, host, g.c, hf.h_cur, kv, .{ .tokens = g.tokens, .pos = g.pos, .window = false, .marks = g.marks }, cin, 0, hl);
+                try host.ple_pipe.?.markConsumed(view.slot, cs);
+                if (next_chunk) |nx| try host.ple_pipe.?.prefetch(nx.stream_id, nx.pos, nx.history, nx.tokens);
+            } else {
+                const kv_all = (try ple_pf.finish(o)) orelse try pleKv(o, m, host, in, segs, 0, rows);
+                const use_ple_batch = window and in.ple_tails != 0 and segs.len > 1 and rows == segs.len and
+                    m.act == .bf16 and m.anchor != null and !m.anchor.?.active and
+                    ((hf.h_cur.ptr | kv_all.ptr) & 15) == 0;
+                if (use_ple_batch) {
+                    try ple_layer.pleBatch(o, m, hf.h_cur, kv_all, in.ple_tails, rows);
+                } else {
+                    var off: usize = 0;
+                    const rstride = hl.rowStride(d.streams, d.hidden);
+                    for (segs, 0..) |g, si| {
+                        const seg_mark = o.arena.mark();
+                        defer o.arena.release(seg_mark);
+                        const cin = if (window) g.c.cin.base() else try o.arena.take((g.c.layout.tail_rows + g.tokens.len) * d.wide() * m.act.size());
+                        try ple(
+                            o,
+                            m,
+                            host,
+                            g.c,
+                            at(hf.h_cur, off * rstride),
+                            at(kv_all, off * m.ple.kv.n),
+                            .{ .tokens = g.tokens, .pos = g.pos, .window = window, .marks = g.marks },
+                            cin,
+                            si,
+                            hl,
+                        );
+                        off += g.tokens.len;
+                    }
+                }
+            }
+        }
+        if (hf.on) {
+            try hf.preAttn(o, m, layer.ahc, rows);
+            if (cap_taps) {
+                if (m.taps.at(i)) |slot| {
+                    const use_prompt = !window and m.taps.prompt_ring != 0 and m.taps.prompt_rows > 0;
+                    const ring_rows = if (use_prompt) m.taps.prompt_rows else m.taps.rows;
+                    const r0: usize = if (use_prompt) rows -| ring_rows else 0;
+                    try hip.plan_ops.tapRingRows(o, at(hf.mix, r0 * d.hidden), in.rings + 8 * r0, in.pos + 4 * r0, rows - r0, d.hidden, slot, m.taps.n, ring_rows);
+                }
+            }
+            const mix_mark = o.arena.mark();
+            const branch = switch (layer.mixer) {
+                .linear => |l| try mixers.linear(o, m, l, segs, i, hf.mix, rows, window),
+                .sparse => |s| try mixers.sparse(o, m, d, s, segs, i, hf.mix, rows, dev_pos, host, .{ .ends = in.ends, .complete = in.complete, .bound = in.bound, .sparse_slots = qsa_slots }),
+            };
+            try hf.preMoe(o, m, layer.mhc, branch, rows);
+            o.arena.release(mix_mark);
+            const moe_mark = o.arena.mark();
+            hf.pending_y = try hip.moe.run(o, m.act, layer.moe, hf.mix, rows, !window);
+            hf.pending_mark = moe_mark;
+            if (i + 1 == m.ple.layer) try hf.flushPending(o, m, m.layers[i + 1].ahc.scale, rows);
+            continue;
+        }
+        if (cap_taps) if (m.taps.at(i)) |slot| try taps_mod.capture(o, m, layer, hf.h_cur, in, rows, slot, window, hl);
+        if (use_exl3_fused) {
+            if ((i == 0 and !hl.isPlanar()) or i == m.ple.layer) try exl3_path.hcBranchSq(o, m, h, null, null, part_sq, rows, hl);
+            try exl3_path.runLayer(o, m, layer, i, segs, h, part_sq, rows, dev_pos, host, in, hl);
+            continue;
         }
         if (i == 0 or i == m.ple.layer) try hcNorm(o, m, h, null, null, x, layer.ahc.scale, rows);
         const inject = try take(o, m.act, rows * d.streams);
@@ -393,7 +548,7 @@ pub fn run(ops: Ops, m: *const model.Model, host: *Host, segs: []const Seg, wind
                 rows,
                 dev_pos,
                 host,
-                .{ .ends = in.ends, .complete = in.complete, .bound = in.bound },
+                .{ .ends = in.ends, .complete = in.complete, .bound = in.bound, .sparse_slots = qsa_slots },
             ),
         };
         try hcBranch(o, m, h, branch, inject, x, layer.mhc.scale, rows);
@@ -406,7 +561,28 @@ pub fn run(ops: Ops, m: *const model.Model, host: *Host, segs: []const Seg, wind
     if (!window) for (segs) |g| {
         g.c.pooled = (g.pos + g.tokens.len) / d.index_ratio;
     };
-    return .{ .mixed = try hcPre(o, m, m.mix, x, rows, null), .streams = h };
+    const mixed: Tensor = switch (mix_mode) {
+        .all => if (use_exl3_fused)
+            (try exl3_path.hcPreFused(o, m, m.mix, h, part_sq, rows, null, &.{}, true, hl)).mixed
+        else if (hf.on)
+            try hf.finishAll(o, m, rows)
+        else
+            try hcPre(o, m, m.mix, x, rows, null),
+        // the fused prefill keeps no x: the last row's mixer input is its streams' HC norm
+        .last_row => blk: {
+            if (hf.on) try hf.flushPending(o, m, m.mix.scale, rows);
+            break :blk try hcPre(o, m, m.mix, if (use_exl3_fused) last_x: {
+                const tmp = try take(o, m.act, d.wide());
+                try hc.hcNormStrided(o, m, at(h, (rows - 1) * hl.rowStride(d.streams, d.hidden)), null, null, tmp, m.mix.scale, 1, hl);
+                break :last_x tmp;
+            } else at(x, (rows - 1) * d.wide()), 1, null);
+        },
+        .none => blk: {
+            if (hf.on) try hf.flushPending(o, m, m.mix.scale, rows);
+            break :blk .{ .ptr = 0, .kind = m.act };
+        },
+    };
+    return .{ .mixed = mixed, .streams = hf.h_cur, .layout = hl };
 }
 
 /// Streams a forward takes at once at most.

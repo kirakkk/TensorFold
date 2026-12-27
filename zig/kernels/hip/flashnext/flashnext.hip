@@ -1,7 +1,25 @@
+// Modified by kirakkk for the Windows HIP and HorizonKV port. See NOTICE.
+
 // Flash Next's own kernels as one code object: residual streams, n-gram hashes, the indexer and sparse attention.
 
 #include "streams.hpp"
 #include "ngram.hpp"
 #include "indexer.hpp"
+#include "indexer_fast.hpp"
+#include "mrope.hpp"
 #include "sparse.hpp"
 #include "sparse_lanes.hpp"
+#include "sparse_vreg1.hpp"
+#include "sparse_vreg1_gate.hpp"
+#include "sparse_prep.hpp"
+#include "idx_wmma12.hpp"
+#include "idx_topk_wmma12.hpp"
+#include "idx_select_wmma12.hpp"
+#include "rope_qsa.hpp"
+#include "sparse_wmma12.hpp"
+#include "union_wmma12.hpp"
+#include "sparse_pair_wmma12.hpp"
+#include "kv_tier.hpp"
+#include "union_fp8_wmma12.hpp"
+#include "sparse_batch.hpp"
+#include "sparse_prep_idx.hpp"

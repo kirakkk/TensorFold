@@ -1,3 +1,5 @@
+// Modified by kirakkk for the Windows HIP and HorizonKV port. See NOTICE.
+
 //! A round's windows (Python `_plan_window`, `_copy_proposal`, `_allocate`): forced, copied or drafted rows.
 const std = @import("std");
 const accept = @import("accept.zig");
@@ -12,6 +14,7 @@ const fill = @import("fill.zig");
 const shape = @import("shape.zig");
 const ev = @import("events.zig");
 const trail = @import("trail.zig");
+const hybrid = @import("hybrid_copy.zig");
 const Engine = @import("engine.zig").Engine;
 const Stream = @import("stream.zig").Stream;
 const Value = ev.Value;
@@ -78,6 +81,7 @@ pub fn plan(e: *Engine, s: *Stream, copied: ?Copy) !Plan {
     } else {
         var copy: Copy = .{};
         if (copied) |c| copy = c else if (s.drafts) copy = try copyProposal(e, s);
+        if (copy.tokens.len > 0 and !try hybrid.agrees(e, s, queued, copy.tokens)) copy = .{};
         const extend = !e.cfg.root_copies and e.alone and e.cfg.context_copies and !copy.recalled and queued != null and queued.?.count > 0;
         if (!extend and lone_copy.enabled(e, s)) {
             const keep = try lone_copy.rows(e, s, copy, true);
@@ -85,6 +89,7 @@ pub fn plan(e: *Engine, s: *Stream, copied: ?Copy) !Plan {
         }
         if (copy.tokens.len > 0 and !extend) {
             p.kind = .copy;
+            if (copied == null and !copy.recalled) if (s.proposer) |pr| if (pr.lastEnd()) |at| hybrid.mark(s, at);
             p.recalled = copy.recalled;
             p.tokens = try a.dupe(u32, copy.tokens);
         } else if (s.drafts and queued != null) {
@@ -109,6 +114,7 @@ pub fn plan(e: *Engine, s: *Stream, copied: ?Copy) !Plan {
                 try @import("context_copy.zig").extend(e, &p, copy.tokens);
                 if (!p.context_copy and e.cfg.node_probabilities) p.deferred_copy = try a.dupe(u32, copy.tokens);
             }
+            if (p.kind == .head and !extend) try hybrid.tail(e, s, &p);
             if (p.context_copy) p.copy_trusted = trustedCopy(s);
         }
     }
@@ -213,7 +219,8 @@ fn headTrunk(e: *Engine, s: *Stream, p: Plan, levels: usize) !?fill.Trunk {
 /// A copy from the context backed by `enter_match` ids (Python `_copy_proposal`), else Recall's when it should pay.
 pub fn copyProposal(e: *Engine, s: *Stream) !Copy {
     if (e.cfg.max_copy == 0 or s.force.items.len > 0 or (e.cfg.root_copies and s.root_copy_miss)) return .{};
-    const width: u32 = if (e.alone) (s.copy_width orelse e.cfg.first_copy) else e.cfg.first_copy;
+    const lone: u32 = if (e.cfg.whole_copies) e.cfg.max_copy else s.copy_width orelse e.cfg.first_copy;
+    const width: u32 = if (e.alone) lone else e.cfg.first_copy;
     const most = @min(@as(i64, width), s.draftRoom() - 1);
     if (s.proposer) |p| if (!e.alone or e.cfg.lone_copies) {
         // a priced proposer's drafts are as it gives them, its none too: no width, length or match gate, no Recall
@@ -313,10 +320,21 @@ pub fn allocate(e: *Engine, plans: []Plan) !void {
     const costs = if (explicit) &untimed else if (live) &own else &e.cfg.shared_costs;
     const overhead = if (explicit or live) 0 else e.rule.overheadMs(plans.len, anySampled(plans));
     const paired = if (explicit or live) null else e.rule.verifyPrice(plans.len, anySampled(plans));
-    const counts = if (paired) |p|
-        try alloc.allocateDrafts(a, fixed, probs, costs, p.fixed, e.rule.row_cost.capRows(plans.len, anySampled(plans), @max(plans.len, e.cfg.batch_rows)), .{ .plain_ms = p.plain, .row_ms = p.row, .least_rows = e.rule.row_cost.leastRows(plans.len, anySampled(plans)) })
+    const cap_rows = if (explicit or live) @max(plans.len, e.cfg.batch_rows) else e.rule.row_cost.capRows(plans.len, anySampled(plans), @max(plans.len, e.cfg.batch_rows));
+    const force_plain = !explicit and !live and @import("shared_drafts.zig").forcePlain(e, plans.len, anySampled(plans));
+    const keep_uniform = !explicit and !live and !force_plain and @import("shared_drafts.zig").keepUniform(e, plans, fixed, cap_rows);
+    const counts = if (force_plain) blk: {
+        const zero = try a.alloc(u32, plans.len);
+        @memset(zero, 0);
+        break :blk zero;
+    } else if (keep_uniform) blk: {
+        const keep = try a.alloc(u32, plans.len);
+        for (plans, keep) |p, *c| c.* = if (p.kind == .head) @intCast(p.count()) else 0;
+        break :blk keep;
+    } else if (paired) |p|
+        try alloc.allocateDrafts(a, fixed, probs, costs, p.fixed, cap_rows, .{ .plain_ms = p.plain, .row_ms = p.row, .least_rows = e.rule.row_cost.leastRows(plans.len, anySampled(plans)) })
     else
-        try alloc.allocateDrafts(a, fixed, probs, costs, overhead, if (explicit or live) @max(plans.len, e.cfg.batch_rows) else e.rule.row_cost.capRows(plans.len, anySampled(plans), @max(plans.len, e.cfg.batch_rows)), .{ .row_ms = if (explicit or live) 0 else e.rule.row_cost.extraMs(plans.len, anySampled(plans)), .least_rows = if (explicit or live) 0 else e.rule.row_cost.leastRows(plans.len, anySampled(plans)) });
+        try alloc.allocateDrafts(a, fixed, probs, costs, overhead, cap_rows, .{ .row_ms = if (explicit or live) 0 else e.rule.row_cost.extraMs(plans.len, anySampled(plans)), .least_rows = if (explicit or live) 0 else e.rule.row_cost.leastRows(plans.len, anySampled(plans)) });
     const trial = if (live) lone_costs.probe(e, plans[0]) else null;
     if (trial) |count| {
         counts[0] = count;

@@ -1,3 +1,5 @@
+// Modified by kirakkk for the Windows HIP and HorizonKV port. See NOTICE.
+
 //! EXL3's decode-row kernels under the contract on HIP: rot_in and the linear at each width, against float64.
 const std = @import("std");
 const hip = @import("hip");
@@ -9,18 +11,21 @@ const c = contract.spec;
 const g = contract.gates;
 const fmt = core.exl3_format;
 const exl3 = hip.launches.exl3;
+const pre = hip.launches.exl3_prefill;
+const ptw1 = hip.launches.exl3_w4a8_ptw1;
 
 /// What a registration launches; a control runs its kind's kernel with one planted fault and must go red at gate 3.
-pub const Reg = struct { rot: bool = false, halves: u32 = 8, bf16_out: bool = false, control: bool = false };
+pub const Reg = struct { rot: bool = false, halves: u32 = 8, bf16_out: bool = false, wide: bool = false, control: bool = false };
 
 /// rot_in, the linear at every width with fp32 out (the head's) and at 4 bits with bf16 out, then a control of each.
 pub const registrations = blk: {
-    var list: [exl3.widths.len + 4]Reg = undefined;
+    var list: [exl3.widths.len + 5]Reg = undefined;
     list[0] = .{ .rot = true };
     for (exl3.widths, 1..) |h, i| list[i] = .{ .halves = h };
     list[exl3.widths.len + 1] = .{ .bf16_out = true };
     list[exl3.widths.len + 2] = .{ .rot = true, .control = true };
     list[exl3.widths.len + 3] = .{ .control = true };
+    list[exl3.widths.len + 4] = .{ .halves = 16, .bf16_out = true, .wide = true };
     break :blk list;
 };
 
@@ -38,6 +43,7 @@ const linear_shapes = [_]c.Shape{
 };
 // the head, 5120 to 129,280 at one row, registered at 8 bits: N sets only the grid
 const head_shapes = linear_shapes ++ [_]c.Shape{sh(1, 129280, 5120)};
+const wide_shapes = [_]c.Shape{ sh(257, 384, 2048), sh(2048, 8192, 2048) };
 // rot_in: n is a row's width (each output sums 128 terms); the same calls' inputs
 const rot_shapes = [_]c.Shape{ sh(64, 512, 128), sh(16, 6144, 128), sh(2, 5120, 128) };
 
@@ -55,6 +61,7 @@ const rot_why = "128-term rotations of bf16 inputs: fp32 is not exact on them, s
 const bf16_why = "bf16 outputs hide a bf16 sum's miss on these inputs; the fp32-output registrations prove fp32 sums";
 
 fn name(r: Reg) []const u8 {
+    if (r.wide) return "hip exl3 tf_exl3_f16_dense_group_wide";
     if (r.control and r.rot) return "control: tf_exl3_rot_in reads the next block's suh";
     if (r.control) return "control: tf_exl3_linear reads its input rows one row late";
     if (r.rot) return "hip exl3 tf_exl3_rot_in (bf16 rows to fp16)";
@@ -83,8 +90,9 @@ pub fn spec(r: Reg) c.Spec {
         .depth = depth,
         .ops = 3,
         .out = if (r.bf16_out) .bf16 else .f32,
-        .tiles = .{ .{ .size = 16 }, blocks, blocks },
-        .served = if (r.halves == 16 and !r.bf16_out and !r.control) &head_shapes else &linear_shapes,
+        .tiles = .{ .{ .size = if (r.wide) 256 else 16 }, blocks, blocks },
+        .served = if (r.wide) &wide_shapes else if (r.halves == 16 and !r.bf16_out and !r.control) &head_shapes else &linear_shapes,
+        .replaces = if (r.wide) "tf_exl3_dense_group_k16" else null,
         .sums = if (r.bf16_out) .{ .bf16 = 0, .why = bf16_why } else .{},
     };
 }
@@ -102,6 +110,8 @@ pub const Case = struct {
     dscale: u64 = 0,
     dt: u64 = 0,
     out: u64 = 0,
+    packed_b: u64 = 0,
+    baseline: u64 = 0,
 
     pub fn init(a: std.mem.Allocator, rt: *const hip.Runtime, s: hip.Stream, l: *const hip.Launcher, reg: Reg) Case {
         return .{ .rig = .{ .a = a, .r = rt, .s = s }, .l = l, .reg = reg };
@@ -176,6 +186,10 @@ pub const Case = struct {
         self.dx = try self.rig.input(std.mem.sliceAsBytes(self.x));
         self.dscale = try self.rig.input(std.mem.sliceAsBytes(self.scale));
         self.out = try self.rig.output(self.count() * (if (self.reg.rot or self.reg.bf16_out) @as(usize, 2) else 4));
+        if (self.reg.wide) {
+            self.packed_b = try self.rig.scratch(k * shape.n * 2);
+            self.baseline = try self.rig.scratch(self.count() * 2);
+        }
         return true;
     }
 
@@ -189,6 +203,18 @@ pub const Case = struct {
         const fault: u64 = if (self.reg.control) 1 else 0;
         if (self.reg.rot) {
             try exl3.rotIn(self.l, self.dx, 2, self.dscale + fault * 128 * 2, self.out, rows, self.shape.n, s);
+        } else if (self.reg.wide) {
+            var args = self.wideArgs(self.out);
+            try ptw1.prepackF16NbGroup(self.l, self.reg.halves, .{
+                .t = .{ self.dt, 0, 0, 0 },
+                .b = .{ self.packed_b, 0, 0, 0 },
+                .stride_k = .{ args.mats[0].stride_k, 0, 0, 0 },
+                .n_nb = .{ @intCast(self.shape.n / 128), 0, 0, 0 },
+                .n_k16 = @intCast(self.shape.k / 16),
+                .count = 1,
+            }, s);
+            args.mats[0].t = self.packed_b;
+            _ = try ptw1.f16DenseGroupWideSubMs(self.l, self.reg.halves, args, s);
         } else {
             const k = self.shape.k;
             const w = fmt.Width{ .halves = @intCast(self.reg.halves) };
@@ -203,6 +229,31 @@ pub const Case = struct {
             try exl3.linear(self.l, self.dx + fault * k * 2, t, self.dscale, self.out, kind, rows, k, self.shape.n, s);
         }
         try self.rig.s.synchronize();
+    }
+
+    fn wideArgs(self: *const Case, out: u64) pre.DenseGroupArgs {
+        const st = exl3.stored(self.dt, self.reg.halves, self.shape.n);
+        var args: pre.DenseGroupArgs = std.mem.zeroes(pre.DenseGroupArgs);
+        args.mats[0] = .{
+            .xh = self.dx,
+            .t = st.words,
+            .stride_k = @intCast(st.stride_k),
+            .stride_nb = @intCast(st.stride_nb),
+            .svh = self.dscale,
+            .y = out,
+            .y_kind = 2,
+            .n = @intCast(self.shape.n),
+        };
+        args.count = 1;
+        args.m = @intCast(self.shape.rows);
+        args.k = @intCast(self.shape.k);
+        args.m_count = args.m;
+        return args;
+    }
+
+    pub fn replaced(self: *Case) ![]const u8 {
+        _ = try pre.denseGroupSubMs(self.l, self.reg.halves, self.wideArgs(self.baseline), self.rig.s.handle);
+        return self.rig.bytes(self.baseline, self.count() * 2);
     }
 
     /// Float64 outputs and their terms' magnitude; with `acc`, each output's sums in that accumulator and order.

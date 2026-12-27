@@ -1,3 +1,5 @@
+// Modified by kirakkk for the Windows HIP and HorizonKV port. See NOTICE.
+
 //! The model-free kernels on a real GPU: every kernel resolves, and each launch matches its host reference.
 const std = @import("std");
 
@@ -11,8 +13,10 @@ pub const gdn_replay = flashnext_mod.gdn_replay;
 pub const forward = flashnext_mod.forward;
 pub const mixers = flashnext_mod.mixers;
 pub const model = flashnext_mod.model;
+pub const kv_tier_store = flashnext_mod.kv_tier_store;
 
 const hipmod = @import("root.zig");
+pub const launches = hipmod.launches;
 pub const Launcher = hipmod.Launcher;
 pub const Runtime = hipmod.Runtime;
 pub const Context = hipmod.Context;
@@ -27,8 +31,12 @@ pub const collective = hipmod.collective;
 pub const abi = hipmod.abi;
 pub const runtime = hipmod.runtime;
 pub const Stream = hipmod.Stream;
+pub const Function = hipmod.Function;
+pub const launch = hipmod.launch;
 pub const DeviceBuffer = hipmod.DeviceBuffer;
 pub const HostBuffer = hipmod.HostBuffer;
+pub const Policy = hipmod.Policy;
+pub const vote = hipmod.vote;
 
 test "the code objects load on this device and every kernel the launchers use resolves" {
     var r = try Runtime.open();
@@ -45,6 +53,7 @@ test "the code objects load on this device and every kernel the launchers use re
 test {
     _ = @import("kernel_tests/gdn.zig");
     _ = @import("kernel_tests/gdn_bits.zig");
+    _ = @import("kernel_tests/gdn_wy.zig");
     _ = @import("kernel_tests/gdn_plan.zig");
     _ = @import("kernel_tests/gdn_window.zig");
     _ = @import("kernel_tests/mamba.zig");
@@ -60,6 +69,31 @@ test {
     _ = @import("kernel_tests/tap.zig");
     _ = @import("kernel_tests/draft.zig");
     _ = @import("kernel_tests/exl3.zig");
+    _ = @import("kernel_tests/exl3_routed.zig");
+    _ = @import("kernel_tests/exl3_prefill.zig");
+    _ = @import("kernel_tests/exl3_fused.zig");
+    _ = @import("kernel_tests/exl3_hc_test.zig");
+    _ = @import("kernel_tests/exl3_hc_frag_test.zig");
+    _ = @import("kernel_tests/exl3_moe_test.zig");
+    _ = @import("kernel_tests/exl3_w4a8_test.zig");
+    _ = @import("kernel_tests/exl3_w4a8_exact_test.zig");
+    _ = @import("kernel_tests/exl3_moe.zig");
+    _ = @import("kernel_tests/exl3_m5.zig");
+    _ = @import("kernel_tests/gdn_m5.zig");
+    _ = @import("kernel_tests/exl3_mm16_gdn.zig");
+    _ = @import("kernel_tests/exl3_verify.zig");
+    _ = @import("kernel_tests/exl3_head_screen.zig");
+    _ = @import("kernel_tests/lane_n_cuts.zig");
+    _ = @import("kernel_tests/hc_nowait.zig");
+    _ = @import("kernel_tests/hc_wmma_i8.zig");
+    _ = @import("kernel_tests/verify_fusion.zig");
+    _ = @import("kernel_tests/gdn_sparse_fusion.zig");
+    _ = @import("kernel_tests/draft_fusion.zig");
+    _ = @import("kernel_tests/router_dense_widths.zig");
+    _ = @import("kernel_tests/lane_b2_hc_verify.zig");
+    _ = @import("kernel_tests/lane_a2_mm16.zig");
+    _ = @import("kernel_tests/router_verify.zig");
+    _ = @import("kernel_tests/lane_k2_moe_verify.zig");
     _ = @import("kernel_tests/dsv41.zig");
     _ = @import("kernel_tests/ops.zig");
     _ = @import("kernel_tests/conv_split.zig");
@@ -81,8 +115,15 @@ test {
     _ = @import("kernel_tests/graph_split.zig");
     _ = @import("kernel_tests/flashnext.zig");
     _ = @import("kernel_tests/flashnext_attn.zig");
+    _ = @import("kernel_tests/flashnext_opt.zig");
+    _ = @import("kernel_tests/flashnext_tier.zig");
     _ = @import("kernel_tests/moe_gate.zig");
     _ = @import("kernel_tests/flashnext_sparse.zig");
+    _ = @import("kernel_tests/flashnext_decode.zig");
+    _ = @import("kernel_tests/flashnext_qsa_prefill.zig");
+    _ = @import("kernel_tests/flashnext_qsa_index.zig");
+    _ = @import("kernel_tests/flashnext_qsa_rope.zig");
+    _ = @import("kernel_tests/flashnext_qsa_pair_rope.zig");
     _ = @import("kernel_tests/nemotron/moe.zig");
     _ = @import("kernel_tests/nemotron/pick.zig");
     _ = @import("kernel_tests/nemotron/attention.zig");

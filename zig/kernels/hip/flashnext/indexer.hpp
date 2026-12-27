@@ -1,3 +1,5 @@
+// Modified by kirakkk for the Windows HIP and HorizonKV port. See NOTICE.
+
 #pragma once
 
 #include "streams.hpp"
@@ -9,6 +11,44 @@ namespace {
 constexpr int kSelectThreads = 1024;
 constexpr int kSelectWaves = kSelectThreads / 32;
 
+// Block b's rotary position for pair f: its first row, or past an image's M-RoPE rows (rope_pos) those 3D coordinates.
+__device__ __forceinline__ int fn_pool_coord(int logical, int pair, const int* rope_pos, int rope_n, int rope_delta) {
+    if (rope_pos == nullptr) return logical;
+    if (logical >= rope_n) return logical + rope_delta;
+    const int ax = (pair % 3 == 1 && pair < 33) ? 1 : ((pair % 3 == 2 && pair < 30) ? 2 : 0);
+    return rope_pos[static_cast<long long>(logical) * 3 + ax];
+}
+
+// Pool one completed block `b` from `src` rows `row0 .. row0 + ratio - 1` (stride `row_stride`, offset `col_off`).
+__device__ __forceinline__ void fn_idx_pool_block(const void* src, long long row0, long long row_stride, int col_off,
+                                                  void* pooled, long long slot, const float* scale, int kind, int b,
+                                                  int dims, int ratio, int rotary, float theta, float eps,
+                                                  float* scratch, float* normed, const int* rope_pos = nullptr,
+                                                  int rope_n = 0, int rope_delta = 0) {
+    const int d = threadIdx.x;
+    float x = 0.f;
+    if (d < dims) {
+        float m = 0.f;
+        for (int k = 0; k < ratio; ++k) m += load(src, kind, (row0 + k) * row_stride + col_off + d);
+        x = rounded(m / static_cast<float>(ratio), kind);
+    }
+    const float rinv = rsqrtf(fn_block_sum(x * x, scratch) / static_cast<float>(dims) + eps);
+    if (d < dims) normed[d] = rounded(x * rinv * scale[d], kind);
+    __syncthreads();
+    if (d < dims) {
+        const int half = rotary >> 1;
+        float y = normed[d];
+        if (d < rotary) {
+            const int f = d < half ? d : d - half;
+            const float freq = 1.f / powf(theta, static_cast<float>(f) / static_cast<float>(half));
+            const float ang = static_cast<float>(fn_pool_coord(b * ratio, f, rope_pos, rope_n, rope_delta)) * freq;
+            const float c = cosf(ang), s = sinf(ang);
+            y = d < half ? normed[f] * c - normed[f + half] * s : normed[f] * s + normed[f + half] * c;
+        }
+        store(pooled, kind, slot * dims + d, rounded(y, kind));
+    }
+}
+
 // Block b: the mean of its ratio raw keys, RMS-normed with scale and rotated at its first position, as tf_qk_rope.
 extern "C" __global__ void __launch_bounds__(kFnThreads)
 tf_fn_idx_pool(const void* raw, void* pooled, const float* scale, int kind, int first, const int* pos, int dims,
@@ -18,28 +58,50 @@ tf_fn_idx_pool(const void* raw, void* pooled, const float* scale, int kind, int 
     // With `pos`, launch x is a row whose completed block (if any) fills slot b; else block first + x fills slot x.
     const int end = pos ? pos[blockIdx.x] + 1 : 0;
     if (pos && end % ratio != 0) return;
-    const int b = pos ? end / ratio - 1 : first + blockIdx.x, d = threadIdx.x;
+    const int b = pos ? end / ratio - 1 : first + blockIdx.x;
     const long long slot = pos ? b : blockIdx.x;
-    float x = 0.f;
-    if (d < dims) {
-        float m = 0.f;
-        for (int k = 0; k < ratio; ++k) m += load(raw, kind, (static_cast<long long>(b) * ratio + k) * dims + d);
-        x = rounded(m / static_cast<float>(ratio), kind);
+    fn_idx_pool_block(raw, static_cast<long long>(b) * ratio, dims, 0, pooled, slot, scale, kind, b, dims, ratio,
+                      rotary, theta, eps, scratch, normed);
+}
+
+// Pool blocks `first .. first + blocks - 1` directly from strided rows starting at `src_row0` (column `col_off`).
+extern "C" __global__ void __launch_bounds__(kFnThreads)
+tf_fn_idx_pool_strided(const void* src, int row_stride, int col_off, int src_row0, void* pooled, const float* scale,
+                       int kind, int first, int dims, int ratio, int rotary, float theta, float eps) {
+    __shared__ float scratch[kFnWaves];
+    __shared__ float normed[kFnThreads];
+    const int x = blockIdx.x;
+    const int b = first + x;
+    const long long row0 = static_cast<long long>(src_row0) + static_cast<long long>(x) * ratio;
+    fn_idx_pool_block(src, row0, row_stride, col_off, pooled, x, scale, kind, b, dims, ratio, rotary, theta, eps,
+                      scratch, normed);
+}
+
+// One block updates the open-block raw ring from `idx` at device positions `pos`, then pools each completed block.
+extern "C" __global__ void __launch_bounds__(kFnThreads)
+tf_fn_idx_update_at(const void* idx, int row_stride, int col_off, void* raw, int raw_cap, void* pooled,
+                    const float* scale, int kind, const int* pos, int rows, int dims, int ratio, int rotary,
+                    float theta, float eps) {
+    __shared__ float scratch[kFnWaves];
+    __shared__ float normed[kFnThreads];
+    const int total = rows * dims;
+    for (int i = threadIdx.x; i < total; i += kFnThreads) {
+        const int r = i / dims, d = i % dims;
+        const long long src = static_cast<long long>(r) * row_stride + col_off + d;
+        const long long dst = static_cast<long long>(pos[r] % raw_cap) * dims + d;
+        if (kind == 0) static_cast<float*>(raw)[dst] = static_cast<const float*>(idx)[src];
+        else static_cast<uint16_t*>(raw)[dst] = static_cast<const uint16_t*>(idx)[src];
     }
-    const float rinv = rsqrtf(fn_block_sum(x * x, scratch) / static_cast<float>(dims) + eps);
-    if (d < dims) normed[d] = rounded(x * rinv * scale[d], kind);
     __syncthreads();
-    if (d >= dims) return;
-    const int half = rotary >> 1;
-    float y = normed[d];
-    if (d < rotary) {
-        const int f = d < half ? d : d - half;
-        const float freq = 1.f / powf(theta, static_cast<float>(f) / static_cast<float>(half));
-        const float ang = static_cast<float>(b * ratio) * freq;
-        const float c = cosf(ang), s = sinf(ang);
-        y = d < half ? normed[f] * c - normed[f + half] * s : normed[f] * s + normed[f + half] * c;
+    for (int r = 0; r < rows; ++r) {
+        const int end = pos[r] + 1;
+        if (end % ratio != 0) continue;
+        const int b = end / ratio - 1;
+        const long long ring0 = static_cast<long long>((b * ratio) % raw_cap);
+        fn_idx_pool_block(raw, ring0, dims, 0, pooled, b, scale, kind, b, dims, ratio, rotary, theta, eps, scratch,
+                          normed);
+        __syncthreads();
     }
-    store(pooled, kind, slot * dims + d, rounded(y, kind));
 }
 
 // Wave w of block (x, y) scores block 8 x + w for rows 8 y ..: the sum over heads of relu(q . key) / sqrt(dims).
