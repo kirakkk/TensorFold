@@ -2,6 +2,8 @@
 
 #pragma once
 
+#include "block_sum.hpp"
+
 #include "../common/vec.hpp"
 #include "../ops/common.hpp"
 
@@ -16,19 +18,6 @@ constexpr int kFnPer = 16;
 // The hyper-connection norm's block: a stream's dims over 1024 threads, four values each at most.
 constexpr int kNormThreads = 1024;
 constexpr int kNormPer = 4;
-
-// A block's sum of a value a thread (`scratch`: a value a wave): each wave by a fixed xor tree, then waves in order.
-__device__ float fn_block_sum(float v, float* scratch) {
-#pragma unroll
-    for (int mask = 16; mask > 0; mask >>= 1) v += __shfl_xor(v, mask, 32);
-    const int wave = threadIdx.x >> 5, waves = (blockDim.x + 31) >> 5;
-    __syncthreads();
-    if ((threadIdx.x & 31) == 0) scratch[wave] = v;
-    __syncthreads();
-    float total = 0.f;
-    for (int w = 0; w < waves; ++w) total += scratch[w];
-    return total;
-}
 
 // Two block sums in one barrier pair (saves a __syncthreads pair for sk and sq in PLE gate).
 __device__ void fn_block_sum2(float& a, float& b, float* s0, float* s1) {
